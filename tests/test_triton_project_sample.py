@@ -11,12 +11,14 @@ from __future__ import annotations
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import torch
 
-from helpers.reprojection import project_and_sample_logic
-from helpers.triton_ops import project_and_sample_triton
+from epo.helpers.reprojection import project_and_sample_logic
+from epo.triton_dev.helpers.reprojection.project_sample import (
+    project_and_sample_triton,
+)
 
 
 def _make_inputs(B=4, N=128, H=64, W=80, dtype=torch.float32, seed=0, device="cuda"):
@@ -435,8 +437,10 @@ def test_fused_loss_epilogue_bit_exact():
     points (pad_mask=False), residuals above ``clamp_max`` (clamped branch)
     and on both sides of ``huber_delta`` (both Huber branches).
     """
-    from helpers.triton_ops import project_sample_huber_triton
-    from losses.dt_loss import compute_chunk_loss_logic
+    from epo.losses.dt_loss import compute_chunk_loss_logic
+    from epo.triton_dev.helpers.reprojection.project_sample import (
+        project_sample_huber_triton,
+    )
 
     xyz, K, P, dt, dt_idx, img_hw = _make_inputs(B=4, N=512, H=64, W=80, seed=11)
     g = torch.Generator(device=xyz.device).manual_seed(99)
@@ -512,7 +516,7 @@ def test_fused_reduction_matches_within_tolerance():
     are integer-valued (exact in fp32) and sums/grads must agree to fp32
     reduction tolerance.
     """
-    from helpers.triton_ops import (
+    from epo.triton_dev.helpers.reprojection.project_sample import (
         project_sample_huber_sum_triton,
         project_sample_huber_triton,
     )

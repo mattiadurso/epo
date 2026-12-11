@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Mattia D'Urso", email = "mattiadurso98@gmail.com" }]
 # EPO itself. Each 3D foundation model / post-processing stage has an extra
-# below, which demo_epo.py pip-installs on first use (wrapper/deps.py), so
+# below, which is pip-installed on first use (src/epo/wrapper/deps.py), so
 # `pip install -e .` is all a fresh env needs.
 dependencies = [
     # < 2.14: its headers need C++20, which gsplat 1.5.3 (--3dgsfy) can't build with.
@@ -20,30 +20,33 @@ dependencies = [
     "kornia>=0.7",
     "pycolmap>=4.0",
     "numpy>=1.26",
+    "scipy",
+    "networkx",
     "tqdm>=4.66",
-    "matplotlib>=3.8",
-    "pandas>=2.0",
     "pillow",
     "opencv-python",
     "scikit-learn",
-    "joblib",
-    "rerun-sdk",
     "huggingface_hub",
     "packaging",
     "tomli; python_version < '3.11'",
 ]
 
-# Per model (wrapper/__init__.py's WRAPPERS keys) and post-processing stage
-# (--densify: any2full, --3dgsfy: resplat). Only what the code EPO runs
+# Per model (src/epo/wrapper/__init__.py's WRAPPERS keys) and post-processing stage
+# (--3dgsfy: resplat). Only what the code EPO runs
 # imports, not the upstream repos' full requirement lists.
 [project.optional-dependencies]
+# The pose metric and the evaluation scripts in benchmark/.
+benchmark = ["pandas>=2.0", "joblib"]
 vggt = ["einops"]
 vggt_omega = ["einops"]
+vggt_omega_416 = ["einops"]
+vggt_omega_416_r512 = ["einops"]
 dvlt = ["accelerate", "hydra-core", "open3d"]
 da3 = ["moviepy<2", "addict", "evo", "omegaconf", "plyfile", "trimesh"]
+da3_giant = ["moviepy<2", "addict", "evo", "omegaconf", "plyfile", "trimesh"]
 mapanything = ["hydra-core", "uniception==0.1.7"]
 pi3x = ["safetensors"]
-any2full = []
+loopmap = ["einops", "safetensors", "scipy"]
 # gsplat + pointops are CUDA builds (scripts/install_resplat.sh, run on first
 # --3dgsfy); gsplat goes in with --no-deps, so its runtime dep rich is listed here.
 resplat = [
@@ -62,28 +65,23 @@ resplat = [
     "sk-video==1.1.10",
     "wandb",
 ]
-all = ["epo[vggt,vggt_omega,dvlt,da3,mapanything,pi3x,any2full,resplat]"]
+all = ["epo[vggt,vggt_omega,vggt_omega_416,vggt_omega_416_r512,dvlt,da3,da3_giant,mapanything,pi3x,loopmap,resplat]"]
 
-[tool.setuptools]
-py-modules = ["epo"]
-packages = ["epo_modules", "modules", "helpers", "losses", "extractors"]
+# third_party/ stays beside src/, so install in place: pip install -e .
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
 
 [tool.black]
 line-length = 88
 target-version = ["py310"]
 extend-exclude = '''
 /(
-    extractors/BDCN
-  | extractors/TEED
-  | extractors/hed
-  | extractors/hed_
-  | extractors/DiffusionEdge
-  | extractors/SAM2
-  | extractors/rcf_torch
-  | optimized_reconstruction.*
-  | benchmarks
-  | benchmarks_full
-  | rerun_video
+    optimized_reconstruction.*
+  | benchmark_results
+  | third_party
 )/
 '''
 
@@ -91,17 +89,9 @@ extend-exclude = '''
 line-length = 88
 target-version = "py310"
 extend-exclude = [
-    "extractors/BDCN",
-    "extractors/TEED",
-    "extractors/hed",
-    "extractors/hed_",
-    "extractors/DiffusionEdge",
-    "extractors/SAM2",
-    "extractors/rcf_torch",
     "optimized_reconstruction",
-    "benchmarks",
-    "benchmarks_full",
-    "rerun_video",
+    "benchmark_results",
+    "third_party",
 ]
 
 [tool.ruff.lint]
@@ -113,7 +103,7 @@ select = [
     "B",      # flake8-bugbear (catches mutable defaults via B006)
     "UP",     # pyupgrade
     "D",      # pydocstyle
-    "PLR0915", # too-many-statements (mirrors CLAUDE.md 40-line rule)
+    "PLR0915", # too-many-statements
 ]
 ignore = [
     "E501",   # line length — Black owns this
@@ -130,13 +120,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["D"]                          # tests don't need full pydocstyle
-"modules/__init__.py" = ["F401"]           # re-exports
-"epo_modules/__init__.py" = ["F401"]       # re-exports
-
-[tool.ruff.lint.isort]
-# ``rerun`` is a third-party dep; pin it so a local ``rerun/`` output dir
-# doesn't get auto-detected as first-party (which diverges from CI).
-known-third-party = ["rerun"]
+"src/epo/modules/__init__.py" = ["F401"]      # re-exports
+"src/epo/epo_modules/__init__.py" = ["F401"]  # re-exports
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

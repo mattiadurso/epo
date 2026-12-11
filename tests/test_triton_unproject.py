@@ -11,11 +11,11 @@ from __future__ import annotations
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import torch
 
-from helpers.reprojection import unproject_2D_to_world
+from epo.helpers.reprojection import unproject_2D_to_world
 
 
 def _make_inputs(B=4, N=512, dtype=torch.float32, seed=0, device="cuda"):

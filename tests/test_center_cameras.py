@@ -12,9 +12,9 @@ import numpy as np
 import pycolmap
 from scipy.spatial.transform import Rotation
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from helpers.reconstruction import (  # noqa: E402
+from epo.helpers.reconstruction import (  # noqa: E402
     center_cameras_to_identity,
     closest_to_identity,
 )

@@ -11,9 +11,9 @@ import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from modules.stopping_criterion import (  # noqa: E402
+from epo.modules.stopping_criterion import (  # noqa: E402
     evaluate_center_err,
     evaluate_pose_changes,
     evaluate_t_err,
