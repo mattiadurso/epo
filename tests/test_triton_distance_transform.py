@@ -15,7 +15,7 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import numpy as np
 import pytest
@@ -26,7 +26,7 @@ cv2 = pytest.importorskip("cv2")
 if not torch.cuda.is_available():
     pytest.skip("Triton EDT requires CUDA", allow_module_level=True)
 
-from helpers.triton_ops import distance_transform_l2_triton  # noqa: E402
+from epo.triton_dev.losses.dt_loss import distance_transform_l2_triton  # noqa: E402
 
 
 def _cv2_reference(edges_np: np.ndarray) -> np.ndarray:
@@ -134,6 +134,22 @@ def test_batch_matches_per_image():
         assert torch.equal(batched[b], distance_transform_l2_triton(edges_t[b]))
         np.testing.assert_allclose(
             batched[b].cpu().numpy(), _cv2_reference(edges[b]), atol=1e-5, rtol=1e-6
+        )
+
+
+def test_lines_split_over_launches(monkeypatch):
+    """More lines than one launch holds (``_EDT_LINES``): the same fields."""
+    import epo.triton_dev.losses.dt_loss as ops
+
+    rng = np.random.default_rng(11)
+    edges = (rng.random((3, 120, 90)) < 0.03).astype(np.float32)
+    edges_t = torch.from_numpy(edges).cuda()
+    ref = distance_transform_l2_triton(edges_t)
+    monkeypatch.setattr(ops, "_EDT_LINES", 100)
+    assert torch.equal(distance_transform_l2_triton(edges_t), ref)
+    for b in range(len(edges)):
+        np.testing.assert_allclose(
+            ref[b].cpu().numpy(), _cv2_reference(edges[b]), atol=1e-5, rtol=1e-6
         )
 
 

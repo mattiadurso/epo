@@ -18,18 +18,18 @@ from __future__ import annotations
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest
 import torch
 
-from helpers.reprojection import (
+from epo.helpers.reprojection import (
     project_and_sample_logic,
     project_world_to_2D,
     undistort_pixels,
     unproject_2D_to_world,
 )
-from losses.dt_loss import compute_chunk_loss_logic
+from epo.losses.dt_loss import compute_chunk_loss_logic
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 K1 = (0.15, -0.1, 0.05, 0.0)  # one per batch row: barrel, pincushion, mild, none
@@ -96,7 +96,9 @@ def test_projection_gradcheck_k1():
 @cuda
 def test_project_sample_k1_matches_torch():
     """Triton forward and every gradient match the torch chain with k1."""
-    from helpers.triton_ops import project_and_sample_triton
+    from epo.triton_dev.helpers.reprojection.project_sample import (
+        project_and_sample_triton,
+    )
 
     xyz, K, P, dt, idx, hw, k1 = _scene()
     ref_in = _leaves(xyz, K, P, k1)
@@ -126,7 +128,7 @@ def test_project_sample_k1_matches_torch():
 @pytest.mark.parametrize("reduce", [False, True])
 def test_fused_loss_k1_matches_unfused(reduce):
     """Fused clamp + Huber (+ row sum) with k1 equals the unfused chain."""
-    from helpers.triton_ops import (
+    from epo.triton_dev.helpers.reprojection.project_sample import (
         project_and_sample_triton,
         project_sample_huber_sum_triton,
         project_sample_huber_triton,
@@ -188,7 +190,9 @@ def test_unproject_k1_triton_matches_torch():
 @cuda
 def test_k1_zero_matches_pinhole():
     """k1 = 0 reproduces the pinhole kernels (values, masks, gradients)."""
-    from helpers.triton_ops import project_sample_huber_triton
+    from epo.triton_dev.helpers.reprojection.project_sample import (
+        project_sample_huber_triton,
+    )
 
     xyz, K, P, dt, idx, hw, _ = _scene()
     pad = torch.ones(xyz.shape[:2], device="cuda", dtype=torch.bool)
@@ -207,7 +211,7 @@ def test_k1_zero_matches_pinhole():
 
 def test_camera_module_radial():
     """k1 is the second learnable column and exports as SIMPLE_RADIAL."""
-    from modules.camera import CameraModule
+    from epo.modules.camera import CameraModule
 
     params = torch.tensor([[300.0, 259.0, 194.0], [500.0, 300.0, 200.0]])
     cam = CameraModule({"a": 0, "b": 1}, ["SIMPLE_PINHOLE"] * 2, params,
@@ -229,7 +233,7 @@ def test_camera_module_radial():
 @cuda
 def test_epo_rejects_unknown_camera_model():
     """Only SIMPLE_PINHOLE / SIMPLE_RADIAL; checked before anything is loaded."""
-    from epo import EPO
+    from epo.epo import EPO
 
     with pytest.raises(ValueError, match="camera_model"):
         EPO(reconstruction_path="/nonexistent", camera_model="OPENCV")

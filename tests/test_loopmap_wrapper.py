@@ -1,0 +1,77 @@
+"""LoopMapWrapper's conversions, with a fake mapper (no weights, CPU).
+
+Checks the inference grid (upstream ``inference_size_hw``), the world-to-camera
+inversion, the principal point at the frame centre, the
+ff_data entries, and the rescale of the exported cameras to the file size.
+"""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+pytest.importorskip("epo.wrapper.loopmap_wrapper")
+from epo.wrapper.loopmap_wrapper import LoopMapWrapper  # noqa: E402
+
+
+class _FakeMapper:
+    """Returns fixed cameras and a constant depth for whatever images it gets."""
+
+    def loop(self, images, max_steps=None, adaptive_stopping=None):
+        """One ``primary`` reconstruction, as ``LoopMapper.loop`` returns."""
+        n, _, h, w = images.shape
+        c2w = torch.eye(4).repeat(n, 1, 1)
+        c2w[:, 0, 3] = torch.arange(n, dtype=torch.float32)
+        k = torch.tensor([[400.0, 0, w / 2], [0, 400.0, h / 2], [0, 0, 1]])
+        rec = SimpleNamespace(
+            camera_to_world=c2w,
+            intrinsics=k.repeat(n, 1, 1),
+            depth=torch.full((n, h, w), 2.0),
+            refinement_steps=3,
+        )
+        return SimpleNamespace(primary=rec)
+
+
+@pytest.fixture()
+def wrapper():
+    """A LoopMapWrapper on the CPU with the fake mapper."""
+    w = object.__new__(LoopMapWrapper)
+    w.device = torch.device("cpu")
+    w.framing = "auto"
+    w.max_steps = w.last_steps = None
+    w.adaptive = True
+    w.model = _FakeMapper()
+    return w
+
+
+@pytest.fixture()
+def scene(tmp_path):
+    """Three 1000x600 images in one camera folder."""
+    folder = tmp_path / "images" / "1"
+    folder.mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    for i in range(3):
+        arr = rng.integers(0, 255, (600, 1000, 3), dtype=np.uint8)
+        Image.fromarray(arr).save(folder / f"{i:03d}.png")
+    return tmp_path / "images"
+
+
+def test_forward_conversions(wrapper, scene, tmp_path):
+    """Grid, poses, principal point, ff_data and the exported cameras."""
+    ff, rec, depths = wrapper.forward(str(scene), str(tmp_path / "out"), save=False)
+    assert wrapper.last_steps == 3
+    assert sorted(ff) == ["1/000.png", "1/001.png", "1/002.png"]
+    e = ff["1/001.png"]
+    assert tuple(e["resize_hw"]) == (304, 512)  # 600 * 512 / 1000 = 307.2 -> 304
+    assert tuple(e["file_wh"]) == (1000, 600)
+    assert torch.allclose(e["pose"][:, 3], torch.tensor([-1.0, 0, 0]))
+    assert torch.allclose(e["intrinsic"][:2, 2], torch.tensor([256.0, 152.0]))
+    assert torch.all(e["depth"] == 2.0) and torch.all(e["confidence"] == 1.0)
+    assert set(depths) == {"1/000", "1/001", "1/002"}
+    cam = next(iter(rec.cameras.values()))
+    assert (cam.width, cam.height) == (1000, 600)
+    fx, fy, cx, cy = cam.params
+    assert np.allclose([fx, cx], [400 * 1000 / 512, 256.0 * 1000 / 512])
+    assert np.allclose([fy, cy], [400 * 600 / 304, 152.0 * 600 / 304])

@@ -1,0 +1,27 @@
+{
+  "mipnerf360": {
+    "dataset_name": "MipNeRF360",
+    "images_path": "/path/to/datasets/mipnerf360",
+    "images_folder": "images_150",
+    "gt_path": "/path/to/datasets/mipnerf360",
+    "gt_folder": "sparse_150",
+    "base_path": "/path/to/runs/vggt/mipnerf360",
+    "reconstruction_folder": "sparse",
+    "depths_folder": "sparse/depths.pth"
+  },
+  "eth3d": {
+    "dataset_name": "ETH3D",
+    "images_path": "/path/to/datasets/eth3d",
+    "images_folder": "images",
+    "gt_path": "/path/to/datasets/eth3d",
+    "gt_folder": "sparse_gt",
+    "base_path": "/path/to/runs/vggt/eth3d",
+    "reconstruction_folder": "sparse",
+    "depths_folder": "sparse/depths.pth"
+  },
+  "reloc": {
+    "data": "/path/to/datasets/reloc",
+    "hloc": "/path/to/hloc_out",
+    "hloc_names": "/path/to/hloc_names"
+  }
+}

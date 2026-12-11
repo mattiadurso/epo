@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Notebooks stay local
+*.ipynb
+.ipynb_checkpoints/
+
+# Run outputs
+benchmark_results/
+optimized_reconstruction*/
+
+# Machine-specific dataset roots (copy paths_example.json)
+paths.json

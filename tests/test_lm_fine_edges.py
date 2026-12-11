@@ -1,0 +1,430 @@
+"""``forward(fine_edges=...)``: edge re-extraction and greyscale storage.
+
+The re-extraction must leave the object as a fresh one built with the finer
+detector would be (same edges, padding, distance fields and sampled depth),
+whatever the first extraction did to the edge cap and the generator; the
+fine stage must restart the per-edge depth on the new edges without touching
+the caller's state. The cache's CUDA parity checks use the same synthetic inputs.
+"""
+
+import os
+import sys
+import weakref
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import epo.epolm as epo_lm
+from epo.epolm import EPOLM, ORIENTED
+from epo.extractors.canny import CannyEdgeDetector
+from epo.lm_helpers import edges
+from epo.lm_helpers.edges import FineGrey, reextract_edges
+from epo.lm_helpers.oriented import oriented_fields
+from epo.lm_helpers.photo import grey_canvas
+from epo.lm_helpers.tangent import site_maps
+from epo.modules.depth import DepthModule
+
+HW, N_IMG, MAX_EDGES = (48, 64), 4, 400
+COARSE = {"low_threshold": 0.15, "high_threshold": 0.20, "hysteresis": True}
+COARSE.update(kernel_size=9, sigma=2)
+FINE = {"sigma": 1.33, "kernel_size": 7}
+
+
+def _images():
+    """Blocky random images: a few hundred Canny edges each."""
+    gen = torch.Generator().manual_seed(0)
+    out = {}
+    for i in range(N_IMG):
+        blocks = torch.rand(1, 1, 6, 8, generator=gen)
+        image = F.interpolate(blocks, size=HW, mode="nearest")[0].expand(3, -1, -1)
+        depth = torch.linspace(2.0, 6.0, HW[1]).expand(HW).clone()
+        depth[: 2 + i] = float("nan")  # some edges without depth
+        out[f"img{i}.jpg"] = {"image": image.contiguous(), "depth": depth}
+    return out
+
+
+def _shell(detector_params, device="cpu", images=None):
+    """An ``EPOLM`` holding the images, edges extracted with ``detector_params``."""
+    lm = object.__new__(EPOLM)
+    torch.nn.Module.__init__(lm)
+    lm.device, lm.dtype = torch.device(device), torch.float32
+    lm.verbose, lm.seed = False, 0
+    lm.rng = torch.Generator(device=device).manual_seed(lm.seed)
+    lm.max_edges = lm.max_edges_points = MAX_EDGES
+    lm.use_depth_confidence = False
+    lm.detector_params = dict(COARSE)
+    p = {**COARSE, **detector_params}
+    lm.edge_extractor = CannyEdgeDetector(device=device, **p)
+    lm.images = _images() if images is None else images
+    for data in lm.images.values():
+        data["depth"] = data["depth"].to(device)
+    lm.image_id_map = {n: i for i, n in enumerate(sorted(lm.images))}
+    lm.z_lr, lm.max_num_iterations, lm.warmup_steps = 5e-3, 100, 25
+    lm.depth_mode = "pixel"
+    ones = torch.ones(N_IMG, 1)
+    lm.sampled_depth = DepthModule(lm.image_id_map, ones, grad=False, device=device)
+    lm._extract_edges()
+    lm._compute_distance_fields()
+    return lm
+
+
+def _stacked(lm, key):
+    return torch.stack([lm.images[n][key] for n in sorted(lm.images)])
+
+
+@pytest.mark.parametrize("releasing", [False, True])
+def test_compaction_moves_every_per_edge_tensor_alike(releasing):
+    """``_compact_edges``: each image's kept edges first, in order, every
+    per-edge tensor (edges, validity, depth, ``a``, the last drops, the
+    oriented normals and per-row bins, the per-image copies) moved alike;
+    the count cut to the largest kept count, padded to 16. With a release
+    pending the dropped edges stay, and the release brings them back."""
+    lm = _shell({})
+    reextract_edges(lm, FINE)
+    N, P = lm.pad_masks.params.shape
+    gen = torch.Generator().manual_seed(1)
+    pad0 = lm.pad_masks.params.clone()
+    drop = pad0 & (torch.rand(N, P, generator=gen) < 0.3)
+    lm.pad_masks.params &= ~drop
+    a0 = torch.randn(N, P, generator=gen)
+    lm.lm_params = {"a": a0.clone()}
+    src = torch.randint(0, N, (9,), generator=gen)
+    bins = torch.randint(0, 8, (9, P), generator=gen).to(torch.uint8)
+    normals = torch.randn(N, P, 2, generator=gen)
+    lm._rows, lm._last_drop, lm._releasing = {"src": src}, drop, releasing
+    lm._on = {"normals": normals, "bins": bins, "k": 8}
+    before = {
+        "e": lm.edges_padded.params.clone(), "z": lm.sampled_depth.depth.clone(),
+        "pad": lm.pad_masks.params.clone(),
+    }  # fmt: skip
+    out = lm._compact_edges(lm.lm_params)
+    keep = before["pad"] | drop if releasing else before["pad"]
+    n = int(keep.sum(1).max())
+    assert lm.pad_masks.params.shape == (N, n + (-n % 16)) == (N, lm.max_edges)
+    assert out["a"] is lm.lm_params["a"]
+    for i in range(N):
+        k = keep[i].nonzero()[:, 0]
+        m = k.shape[0]
+        pairs = (
+            (lm.edges_padded.params, before["e"]), (lm.sampled_depth.depth, before["z"]),
+            (out["a"], a0), (lm._on["normals"], normals),
+            (lm.pad_masks.params, before["pad"]), (lm._last_drop, drop),
+        )  # fmt: skip
+        for new, old in pairs:
+            assert torch.equal(new[i, :m], old[i, k])
+        live = int(lm._live_bound()[i])  # releasing: drops may end the row
+        assert not lm.pad_masks.params[i, live:].any()
+        assert live == m if not releasing else live <= m
+        name = sorted(lm.images)[i]
+        d = lm.images[name]
+        assert torch.equal(d["edges_padded"], lm.edges_padded.params[i])
+        assert torch.equal(d["pad_mask"].bool(), lm.pad_masks.params[i])
+    for r in range(9):
+        k = keep[src[r]].nonzero()[:, 0]
+        assert torch.equal(lm._on["bins"][r, : k.shape[0]], bins[r, k])
+    if releasing:
+        lm._release(out)
+        assert int(lm.pad_masks.params.sum()) == int(pad0.sum())
+
+
+def test_bad_options_fail_up_front():
+    """Options the stages cannot run are rejected before any LM work."""
+    lm = object.__new__(EPOLM)
+    torch.nn.Module.__init__(lm)
+    lm.edge_extractor = CannyEdgeDetector(device="cpu")
+    lm.fixed_mask = torch.zeros(N_IMG, dtype=torch.bool)
+    check = lm._check_last_stage_options
+    for mutual in (None, True, {"tau0": 2.0}, {"tau0": 2.0, "kpar": 0.1}):
+        check("pixel", FINE, mutual)
+    check("image", None, None)
+    check("pixel", None, None, True)
+    check("pixel", None, None, False, ORIENTED)
+    bad = [
+        ("image", FINE, None),
+        ("image", None, True),
+        ("image", None, None, True),
+        ("image", None, None, False, ORIENTED),
+        ("pixel", None, False),
+        ("pixel", None, {"tau": 2.0}),
+    ]
+    for args in bad:
+        with pytest.raises(ValueError):
+            check(*args)
+    lm.fixed_mask[1] = True
+    with pytest.raises(ValueError, match="fixed"):
+        check("pixel", FINE, None)
+    check("pixel", None, True)
+    lm.fixed_mask[1], lm.edge_extractor = False, torch.nn.Identity()
+    with pytest.raises(ValueError, match="Canny"):
+        check("pixel", FINE, None)
+    with pytest.raises(ValueError, match="Canny"):
+        check("pixel", None, None, False, ORIENTED)
+
+
+def test_reextraction_matches_a_fresh_extraction():
+    """In place, after a coarse pass, the same tensors as a fresh fine object."""
+    lm, fresh = _shell({}), _shell(FINE)
+    assert lm.max_edges < MAX_EDGES  # the coarse pass lowered the cap
+    torch.randperm(1000, generator=lm.rng)  # and the generator moved on
+    reextract_edges(lm, FINE)
+    assert lm.edge_extractor.canny.sigma == (1.33, 1.33)
+    assert lm.edge_extractor.canny.low_threshold == COARSE["low_threshold"]
+    assert torch.equal(lm.edges_padded.params, _stacked(fresh, "edges_padded"))
+    assert torch.equal(lm.pad_masks.params, _stacked(fresh, "pad_mask").bool())
+    # cv2's CPU distance transform (the fallback off the GPU) was seen to
+    # differ by an ulp between calls on equal edge maps.
+    torch.testing.assert_close(
+        lm.dt_fields.params[:, 0], _stacked(fresh, "dt_field"), rtol=0, atol=1e-5
+    )
+    assert torch.equal(lm.sampled_depth.depth, _stacked(fresh, "sampled_depth"))
+
+
+def test_reextraction_shapes_and_depth_module():
+    """New edge count everywhere; the depth correction restarts at 0."""
+    lm = _shell({})
+    reextract_edges(lm, FINE)
+    P = lm.max_edges
+    assert P == MAX_EDGES  # the fine images have more edges than the cap
+    assert lm.edges_padded.params.shape == (N_IMG, P, 2)
+    assert lm.pad_masks.params.shape == (N_IMG, P)
+    assert lm.pad_masks.params.dtype == torch.bool
+    assert lm.dt_fields.params.shape == (N_IMG, 1, *HW)
+    assert lm.sampled_depth.depth.shape == (N_IMG, P)
+    assert lm.sampled_depth.per_pixel and not lm.sampled_depth.params.requires_grad
+    assert torch.equal(lm.sampled_depth.params, torch.zeros(N_IMG, P, 2))
+    # Edges without depth are folded into the padding.
+    z = lm.sampled_depth.depth[lm.pad_masks.params]
+    assert bool(torch.isfinite(z).all()) and bool((z > 0).all())
+
+
+def _mixed_images():
+    """Vary the RGB extents and insertion order, with depths already padded."""
+    images = dict(reversed(_images().items()))
+    gen = torch.Generator().manual_seed(7)
+    for i, d in enumerate(images.values()):
+        h, w = HW if i % 2 == 0 else (HW[0] - 6, HW[1] - 5)
+        d["image"] = torch.rand(3, h, w, generator=gen)
+    return images
+
+
+def test_cached_grey_matches_rgb_for_mixed_sizes():
+    """The batch hook maps each grey image to its name and keeps its extent."""
+    lm = _shell({}, images=_mixed_images())
+    cache = FineGrey(
+        {n: torch.empty_like(d["image"][:1]) for n, d in lm.images.items()}
+    )
+    reextract_edges(lm, FINE, on_batch=cache.copy_batch)
+    args = (FINE["sigma"], FINE["kernel_size"], HW)
+    grey, sites = grey_canvas(lm, HW), site_maps(lm, *args)
+    masks = _stacked(lm, "pad_mask").clone()
+    lm._fine_grey = cache
+    lm._park_inputs()
+
+    assert torch.equal(grey_canvas(lm, HW).view(torch.int32), grey.view(torch.int32))
+    assert torch.equal(site_maps(lm, *args).view(torch.int32), sites.view(torch.int32))
+    assert torch.equal(_stacked(lm, "pad_mask"), masks)
+    assert all(d["edges_map"].dtype == torch.bool for d in lm.images.values())
+    assert all("dt_field" not in d for d in lm.images.values())
+
+
+def _fine_consumer_tensors(lm):
+    """Inputs reaching the solver's oriented, tangent and photo paths."""
+    args = (FINE["sigma"], FINE["kernel_size"], HW)
+    fields, normals = oriented_fields(lm, 8, True, 2.0, *args)
+    return grey_canvas(lm, HW), fields, normals, site_maps(lm, *args)
+
+
+def _inject_conversion_oom(monkeypatch):
+    """Fail on the second tile so the first tile reaches the cache."""
+    convert = edges.rgb_to_grey
+    calls = []
+
+    def fail_after_one(tile):
+        calls.append(tile.shape)
+        if len(calls) == 2:
+            raise torch.OutOfMemoryError("simulated grey conversion OOM")
+        return convert(tile)
+
+    monkeypatch.setattr(edges, "rgb_to_grey", fail_after_one)
+    return calls
+
+
+def test_conversion_oom_discards_partial_cache(monkeypatch):
+    """An OOM after the first tile discards the cache and stops later writes."""
+    monkeypatch.setattr(edges, "_GREY_TILE_PIXELS", 8)
+    calls = _inject_conversion_oom(monkeypatch)
+    first, second = torch.zeros(1, 4, 4), torch.zeros(1, 4, 4)
+    cache = FineGrey({"a": first, "b": second}, canvas=first)
+    rgb = torch.ones(1, 3, 4, 4)
+    cache.copy_batch(["a"], rgb)
+    cache.copy_batch(["b"], rgb)
+    assert len(calls) == 2
+    assert first[:, :2].count_nonzero() == 8 and not first[:, 2:].any()
+    assert not second.any()
+    assert not cache.images and cache.canvas is None
+
+
+def _inject_host_cache_oom(monkeypatch, images):
+    """Fail only the packed CPU greyscale allocation."""
+    empty = torch.empty
+    pixels = sum(d["image"][0].numel() for d in images.values())
+    attempts = []
+
+    def fail_cache(*args, **kwargs):
+        if args == (pixels,) and kwargs == {"dtype": torch.float32, "device": "cpu"}:
+            attempts.append(pixels)
+            raise RuntimeError("DefaultCPUAllocator: can't allocate memory")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_cache)
+    return attempts
+
+
+@pytest.mark.parametrize(
+    ("group_count", "host_oom", "cached"),
+    [(32, False, False), (40, False, False), (64, False, True), (64, True, False)],
+)
+def test_host_grey_allocation(monkeypatch, group_count, host_oom, cached):
+    """The host cache requires net stack savings and a successful allocation."""
+    full, small = torch.empty(3, *HW), torch.empty(3, HW[0] - 6, HW[1] - 5)
+    images = {str(i): {"image": full} for i in range(group_count)}
+    images.update({f"small{i}": {"image": small} for i in range(8)})
+    lm = SimpleNamespace(
+        images=images,
+        image_id_map={n: i for i, n in enumerate(images)},
+        device="cuda",
+    )
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    attempts = _inject_host_cache_oom(monkeypatch, images) if host_oom else []
+    cache = edges.make_fine_grey(lm, device_budget=0, host_budget=1024**3)
+    assert (cache is not None) == cached
+    assert len(attempts) == int(host_oom)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fine grey cache needs CUDA")
+@pytest.mark.parametrize(
+    "storage",
+    ["resident", "pageable", "budget", "from_ff", "host_oom", "conversion_oom"],
+)
+def test_cuda_fine_grey_matches_original_readers(monkeypatch, storage):
+    """Run the production fine preparation and all readers on mixed extents."""
+    lm = _shell({}, device="cuda", images=_mixed_images())
+    if storage != "from_ff":
+        lm.image_path_list = list(lm.images)  # disk-backed in production
+    lm._on_cfg = ORIENTED
+    monkeypatch.setattr(edges, "_GREY_TILE_PIXELS", 1024)  # split each image
+    resident = storage in ("resident", "from_ff")
+    monkeypatch.setattr(
+        epo_lm, "_FINE_GREY_DEVICE_BUDGET", float("inf") if resident else 0
+    )
+    if storage == "budget":
+        monkeypatch.setattr(epo_lm, "_FINE_GREY_HOST_BUDGET", 0)
+    # Force host eligibility for this tiny mixed-size fixture.
+    monkeypatch.setattr(edges, "_host_stack_saving", lambda images: 1024**3)
+    reextract_edges(lm, FINE)
+    for d in lm.images.values():
+        d["edges_map"] = d["edges_map"].cpu()  # original float parking
+    reference = _fine_consumer_tensors(lm)
+
+    calls = _inject_conversion_oom(monkeypatch) if storage == "conversion_oom" else None
+    attempts = (
+        _inject_host_cache_oom(monkeypatch, lm.images) if storage == "host_oom" else []
+    )
+    lm._prepare_fine_stage({}, FINE, None)
+    lm._sync()  # the production fine stage synchronizes before its consumers
+    cache = lm._fine_grey
+    if storage == "resident":
+        assert cache.canvas.is_cuda and grey_canvas(lm, HW) is cache.canvas
+    elif storage == "pageable":
+        assert cache.canvas is None and all(
+            g.device.type == "cpu" for g in cache.images.values()
+        )
+    else:
+        assert cache is None
+    if calls is not None:
+        assert len(calls) == 2
+    assert len(attempts) == int(storage == "host_oom")
+    for expected, actual in zip(reference, _fine_consumer_tensors(lm), strict=True):
+        if actual.is_floating_point():
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+        else:
+            assert torch.equal(actual, expected)
+
+
+def test_photo_rebuild_releases_obsolete_profiles(monkeypatch):
+    """Only grey survives a profile rebuild after the pad mask changes."""
+    lm = _shell({})
+    reextract_edges(lm, FINE)
+    lm._site = torch.zeros(N_IMG, *HW, 3)
+    lm._ph_cfg = {"half": 2, "weight": None}
+    lm._rows = {"src": torch.zeros(1, dtype=torch.long)}
+    lm.rx_info = {}
+    lm._geo = lambda: {}
+    lm._triton_rows = lambda: False
+    grey = torch.zeros(N_IMG, *HW)
+    xy, pad = lm.edges_padded.params, lm.pad_masks.params
+    lm._ph_ctx = {
+        "key": (id(lm._site), xy.data_ptr(), xy._version, pad._version),
+        "grey": grey,
+        "prof": torch.zeros(1),
+        "pok": torch.zeros(1, dtype=torch.bool),
+    }
+    prof, pok = (weakref.ref(lm._ph_ctx[k]) for k in ("prof", "pok"))
+    pad.logical_not_()
+
+    def rebuild(canvas, site, xy, pad, half):
+        assert canvas is grey and lm._ph_ctx is None
+        assert prof() is None and pok() is None
+        return torch.zeros(1), torch.zeros(1, dtype=torch.bool)
+
+    monkeypatch.setattr(epo_lm, "source_profiles", rebuild)
+    monkeypatch.setattr(epo_lm, "photo_shifts", lambda *args: None)
+    lm._photo_stage({}, 1.0, 1)
+    assert lm._ph_ctx["grey"] is grey
+
+
+def test_fine_stage_restarts_the_depth_on_the_new_edges():
+    """``_fine_stage``: new ``a``, stored at once; one stage logged later."""
+    lm = _shell({})
+    P0 = lm.max_edges
+    lm.timings = {"lm_compile": 0.5, "total_loading": 1.0}
+    lm.last_stage_info = {}
+    lm.lm_params = {"a": torch.ones(N_IMG, P0), "q": torch.zeros(N_IMG, 4)}
+    seen = {}
+
+    def warm_up(params, clamp, huber_delta, chunk_rows):
+        seen["warm"] = (params["a"].shape, clamp, lm._lm_warm)
+        lm.timings["lm_compile"] = 0.25
+
+    def last_stage(params, step, iters, auc, opts, last, prefix=""):
+        seen["last"] = (step, iters, last, prefix)
+        return params, step + 7, 0.0
+
+    lm._warm_up, lm._last_stage = warm_up, last_stage
+    opts = {"huber_delta": 0.5, "chunk_rows": 512}
+    out, step, untimed = lm._fine_stage(
+        lm.lm_params, FINE, 30, 100, (None, None, 5), opts, (3.0, 2, True)
+    )
+    P = lm.max_edges
+    assert P != P0
+    assert torch.equal(out["a"], torch.zeros(N_IMG, P))
+    # The object never pairs the new edges with the old ``a``, even if the
+    # stage raises.
+    assert out["q"] is lm.lm_params["q"] and out["a"] is lm.lm_params["a"]
+    assert seen["warm"] == ((N_IMG, P), 3.0, False)
+    assert seen["last"] == (30, 100, (3.0, 3, True), "fine_")
+    assert step == 37 and lm.last_stage_info["fine_iterations"] == 7
+    assert lm.timings["lm_compile"] == 0.75
+    assert lm.timings["total_loading"] == 1.0 + lm.timings["fine_edges"]
+    assert untimed >= lm.timings["fine_edges"] > 0
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    print("ok")

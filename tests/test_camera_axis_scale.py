@@ -14,10 +14,10 @@ import pycolmap
 import pytest
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from helpers.load import process_camera  # noqa: E402
-from modules.camera import CameraModule  # noqa: E402
+from epo.helpers.load import process_camera  # noqa: E402
+from epo.modules.camera import CameraModule  # noqa: E402
 
 
 def _camera(width, height, params, model="PINHOLE"):
@@ -93,3 +93,30 @@ def test_camera_module_applies_aspect_to_fy_only():
     assert torch.equal(K[:, 0, 0], square[:, 0, 0])
     assert torch.allclose(K[:, 1, 1], k[:, 0] * aspect)
     assert torch.equal(K[:, :2, 2], square[:, :2, 2])
+
+
+@pytest.mark.parametrize("pad", [True, False])
+def test_export_takes_the_square_padding_out_of_the_principal_point(tmp_path, pad):
+    """``load_with_pad``: the image is centre-padded to a square before the resize, and the padding moves the
+    principal point in EPO's frame. The export left it in: 640 x 480, cy 240 came back as 320.
+    """
+    from types import SimpleNamespace
+
+    from epo.helpers.load import resize_geometry
+    from epo.helpers.reconstruction import build_reconstruction
+
+    camera = _camera(640, 480, [500.0, 320.0, 240.0], model="SIMPLE_PINHOLE")
+    coords, scale, hw = resize_geometry(640, 480, 512, pad)
+    _, params, _ = process_camera(camera, images_size=512, load_with_pad=pad, image_wh=(640, 480),
+                                  resized_wh=None if pad else (hw[1], hw[0]))  # fmt: skip
+    epo = SimpleNamespace(
+        images={"a.png": {"cam_id": 1, "scale": scale, "coords": coords, "hw": hw}},
+        intrinsics=SimpleNamespace(get_camera_parameters=lambda cam: ("SIMPLE_PINHOLE", params.float()),
+                                   image_to_tensor_idx={1: 1}),  # fmt: skip
+        poses=SimpleNamespace(get_image_Rt=lambda names: (torch.eye(3)[None], torch.zeros(1, 3))),
+        camera_model="SIMPLE_PINHOLE", anchor_image="a.png", images_not_in_viewgraph=set(), load_with_pad=pad,
+    )  # fmt: skip
+    rec = build_reconstruction(epo, str(tmp_path), save_points=False)
+    out = rec.cameras[1]
+    assert (out.width, out.height) == (640, 480)
+    assert out.params.tolist() == pytest.approx([500.0, 320.0, 240.0], abs=1e-3)

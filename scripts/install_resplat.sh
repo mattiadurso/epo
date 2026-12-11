@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup of ReSplat (feed-forward 3DGS) for `demo_epo.py --3dgsfy`,
+# One-time setup of ReSplat (feed-forward 3DGS) for `epo_offline.py --3dgsfy`,
 # inside the EPO env:
 #
 #   conda activate epo && bash scripts/install_resplat.sh
@@ -58,7 +58,7 @@ rm -rf "$BUILD/pointops/build" "$BUILD"/pointops/*.egg-info
 
 # 4. Pure-Python deps imported by ReSplat's config / model modules: the
 #    missing ones of pyproject.toml's [resplat] extra.
-"$PY" -c "import sys; sys.path.insert(0, '$ROOT'); \
-from wrapper.deps import ensure_extra; ensure_extra('resplat')"
+"$PY" -c "import sys; sys.path.insert(0, '$ROOT/src'); \
+from epo.wrapper.deps import ensure_extra; ensure_extra('resplat')"
 
-"$PY" -c "import gsplat, pointops, e3nn; print('ReSplat ready: demo_epo.py --3dgsfy')"
+"$PY" -c "import gsplat, pointops, e3nn; print('ReSplat ready: epo_offline.py --3dgsfy')"
