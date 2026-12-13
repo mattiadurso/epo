@@ -27,8 +27,9 @@ The images enter the network through the shared loader
 - on CUDA, patches ``model.aggregator`` with VGGT-Omega's fused blocks and
   SageAttention (:func:`_use_fused_blocks`, :func:`_use_sage_attention`).
 
-LoopMap has no confidence head: confidence is 1 everywhere and the sparse
-cloud keeps every finite, positive depth.
+LoopMap has no confidence head: ``depth_conf`` is ``None`` (omitted from
+``depths.pth`` and ``ff_data`` so downstream dense refitting and confidence
+filtering keep every finite, positive depth).
 
 Weights: a Hugging Face repo id (default ``facebook/loopmap``, gated: accept
 the FAIR Noncommercial Research License first), a local directory with
@@ -152,7 +153,7 @@ class LoopMapWrapper(BaseWrapper):
             "extrinsic": extrinsic.float().cpu().numpy(),
             "intrinsic": intrinsic.float().cpu().numpy(),
             "depth_map": depth.cpu().numpy(),
-            "depth_conf": np.ones(tuple(depth.shape), dtype=np.float32),
+            "depth_conf": None,
         }
         del result, rec, depth
         torch.cuda.empty_cache()

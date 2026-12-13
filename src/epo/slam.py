@@ -452,7 +452,11 @@ def overlap_ratios(map_depths: dict, ff_data: dict, keys: list[str], q=0.5) -> d
     for k in keys:
         d_map, c_map = map_depths[k]
         d_new = ff_data[k]["depth"].numpy()
-        c_new = ff_data[k]["confidence"].numpy()
+        c_new = (
+            ff_data[k]["confidence"].numpy()
+            if "confidence" in ff_data[k]
+            else np.ones_like(d_new)
+        )
         valid = (d_map > 0) & (d_new > 0) & np.isfinite(d_map) & np.isfinite(d_new)
         valid &= (c_map >= np.quantile(c_map, q)) & (c_new >= np.quantile(c_new, q))
         ratios[k] = (
@@ -1029,10 +1033,13 @@ class EPOSLAM:
         return s, overlap_rigid(self.poses, scaled, shared)
 
     def _depth_conf(self, key) -> tuple:
-        return (
-            self.entries[key]["depth"].numpy(),
-            self.entries[key]["confidence"].numpy(),
+        d = self.entries[key]["depth"].numpy()
+        c = (
+            self.entries[key]["confidence"].numpy()
+            if "confidence" in self.entries[key]
+            else np.ones_like(d)
         )
+        return d, c
 
     def _insert(self, ff, poses, keys, s, G_inv) -> list:
         """Add the window's new keyframes to the map; returns their keys."""

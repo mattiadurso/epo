@@ -2464,14 +2464,16 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             edges_map = edges_maps[image_name]
             if "confidence" in self.images[image_name] and self.use_depth_confidence:
                 confidence = self.images[image_name]["confidence"]
-                # clamp the denominator: a constant confidence map would
-                # otherwise divide by zero and NaN-drop every edge
-                confidence = (confidence - confidence.min()) / (
-                    confidence.max() - confidence.min()
-                ).clamp(min=1e-8)
-                valid_depth_mask = (confidence > confidence_threshold) & (
-                    ~torch.isnan(confidence)
-                )
+                c_min, c_max = confidence.min(), confidence.max()
+                if float(c_max - c_min) <= 1e-8:
+                    # A constant finite confidence map carries no relative
+                    # ranking; keep its finite edges instead of normalizing to 0.
+                    valid_depth_mask = torch.isfinite(confidence)
+                else:
+                    confidence = (confidence - c_min) / (c_max - c_min)
+                    valid_depth_mask = (confidence > confidence_threshold) & (
+                        ~torch.isnan(confidence)
+                    )
                 valid_edges_map = edges_map * valid_depth_mask.to(self.dtype)
                 valid_edges = (
                     valid_edges_map.squeeze().nonzero().flip(dims=(1, 0))

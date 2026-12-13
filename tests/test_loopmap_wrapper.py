@@ -68,10 +68,30 @@ def test_forward_conversions(wrapper, scene, tmp_path):
     assert tuple(e["file_wh"]) == (1000, 600)
     assert torch.allclose(e["pose"][:, 3], torch.tensor([-1.0, 0, 0]))
     assert torch.allclose(e["intrinsic"][:2, 2], torch.tensor([256.0, 152.0]))
-    assert torch.all(e["depth"] == 2.0) and torch.all(e["confidence"] == 1.0)
+    assert torch.all(e["depth"] == 2.0) and "confidence" not in e
     assert set(depths) == {"1/000", "1/001", "1/002"}
+    assert all("confidence" not in entry for entry in depths.values())
     cam = next(iter(rec.cameras.values()))
     assert (cam.width, cam.height) == (1000, 600)
     fx, fy, cx, cy = cam.params
     assert np.allclose([fx, cx], [400 * 1000 / 512, 256.0 * 1000 / 512])
     assert np.allclose([fy, cy], [400 * 600 / 304, 152.0 * 600 / 304])
+
+
+def test_loopmap_depths_survive_dense_refit_export(wrapper, scene, tmp_path):
+    """Omitting placeholder confidence keeps all valid depths in dense export."""
+    from epo.lm_helpers.depth_refit import refit_depth_maps
+
+    _, _, depths = wrapper.forward(str(scene), str(tmp_path / "out"), save=False)
+    entry = next(iter(depths.values()))
+    d = entry["depth"]
+    h, w = d.shape
+    item = {
+        "depth": d,
+        "confidence": entry.get("confidence"),
+        "image": torch.zeros(3, h, w),
+        "xy": torch.tensor([[10.0, 10.0], [20.0, 20.0]]),
+        "t": torch.tensor([2.0, 2.0]),
+    }
+    out = refit_depth_maps([item], "field")[0]
+    assert int(out.count_nonzero()) == h * w
