@@ -382,6 +382,28 @@ def _columns(  # noqa: PLR0913
     c13 = g2 * keep
     c14 = da_t * keep
     c15 = dk_t * keep
+    # A select after the products: an invalid edge (e.g. near the target's
+    # centre plane or at a radial fold where 1 + k1 * r_d^2 == 0) can produce
+    # infinite/NaN intermediate terms, and inf * 0 = NaN would poison the row's
+    # normal equations (lm_helpers.residuals selects too).
+    ok = keep != 0.0
+    dr_dz = tl.where(ok, dr_dz, 0.0)
+    c0 = tl.where(ok, c0, 0.0)
+    c1 = tl.where(ok, c1, 0.0)
+    c2 = tl.where(ok, c2, 0.0)
+    c3 = tl.where(ok, c3, 0.0)
+    c4 = tl.where(ok, c4, 0.0)
+    c5 = tl.where(ok, c5, 0.0)
+    c6 = tl.where(ok, c6, 0.0)
+    c7 = tl.where(ok, c7, 0.0)
+    c8 = tl.where(ok, c8, 0.0)
+    c9 = tl.where(ok, c9, 0.0)
+    c10 = tl.where(ok, c10, 0.0)
+    c11 = tl.where(ok, c11, 0.0)
+    c12 = tl.where(ok, c12, 0.0)
+    c13 = tl.where(ok, c13, 0.0)
+    c14 = tl.where(ok, c14, 0.0)
+    c15 = tl.where(ok, c15, 0.0)
     if EXT:
         # k2 columns are r^2 times the k1 ones. The source principal point
         # moves the distorted ray by -(dcx / fs, dcy / fsy), mapped to the
@@ -390,42 +412,12 @@ def _columns(  # noqa: PLR0913
         a_s = 2.0 * sps * inv
         cpp = -1.0 / (ss * fs)
         cpy = -1.0 / (ss * fsy)
-        e0 = -gxs * r2s * r2s * inv * keep
-        e1 = cpp * (xs2 * s0 - a_s * dx * gxs) * keep
-        e2 = cpy * (xs2 * s1 - a_s * dy * gxs) * keep
-        e3 = ft * r2t * r2t * gp * keep
-        e4 = gx * keep
-        e5 = gy * keep
-        # A select after the products: an invalid edge almost on the target's
-        # centre plane has infinite terms (r2t^2; with a k2, st), and inf * 0
-        # = NaN would poison its row's block (lm_helpers.residuals selects
-        # too). Only in this layout, where it was met: the base layout has no
-        # r2t^2 term (its st can still overflow with a k2: never met), and
-        # its kernel's sums move at round-off with any change of its code.
-        ok = keep != 0.0
-        dr_dz = tl.where(ok, dr_dz, 0.0)
-        c0 = tl.where(ok, c0, 0.0)
-        c1 = tl.where(ok, c1, 0.0)
-        c2 = tl.where(ok, c2, 0.0)
-        c3 = tl.where(ok, c3, 0.0)
-        c4 = tl.where(ok, c4, 0.0)
-        c5 = tl.where(ok, c5, 0.0)
-        c6 = tl.where(ok, c6, 0.0)
-        c7 = tl.where(ok, c7, 0.0)
-        c8 = tl.where(ok, c8, 0.0)
-        c9 = tl.where(ok, c9, 0.0)
-        c10 = tl.where(ok, c10, 0.0)
-        c11 = tl.where(ok, c11, 0.0)
-        c12 = tl.where(ok, c12, 0.0)
-        c13 = tl.where(ok, c13, 0.0)
-        c14 = tl.where(ok, c14, 0.0)
-        c15 = tl.where(ok, c15, 0.0)
-        e0 = tl.where(ok, e0, 0.0)
-        e1 = tl.where(ok, e1, 0.0)
-        e2 = tl.where(ok, e2, 0.0)
-        e3 = tl.where(ok, e3, 0.0)
-        e4 = tl.where(ok, e4, 0.0)
-        e5 = tl.where(ok, e5, 0.0)
+        e0 = tl.where(ok, -gxs * r2s * r2s * inv * keep, 0.0)
+        e1 = tl.where(ok, cpp * (xs2 * s0 - a_s * dx * gxs) * keep, 0.0)
+        e2 = tl.where(ok, cpy * (xs2 * s1 - a_s * dy * gxs) * keep, 0.0)
+        e3 = tl.where(ok, ft * r2t * r2t * gp * keep, 0.0)
+        e4 = tl.where(ok, gx * keep, 0.0)
+        e5 = tl.where(ok, gy * keep, 0.0)
     else:
         e0 = keep * 0.0
         e1 = e0
