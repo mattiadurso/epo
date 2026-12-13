@@ -112,7 +112,7 @@ def lm_system(
         land = _new_landmarks(rows, *params["a"].shape, n_params, device, dtype, over)
     groups = _groups(rows, build_land, chunk_rows)
     kw = {"clamp_max": clamp_max, "huber_delta": huber_delta, "min_depth": min_depth}
-    cost, blocks = torch.zeros((), device=device, dtype=torch.float64), []
+    cost, blocks, cnts = torch.zeros((), device=device, dtype=torch.float64), [], []
     if triton:
         # All rows in one batch: the relative poses, then the row costs and
         # valid counts (one launch), unless the line search's trial point
@@ -132,12 +132,16 @@ def lm_system(
         if triton:
             b = _group_triton(params, geo, rows, group, rel, g_land, row_cost, **kw)
         else:
-            c_rows, b = _group_torch(
+            c_rows, n_rows, b = _group_torch(
                 params, geo, rows, group, R, t, g_land, need_jac, compiled=compiled,
                 **kw,
             )  # fmt: skip
             cost += c_rows.double().sum()
+            if row_cost is not None:
+                cnts.append(n_rows)
         blocks.append(b)
+    if not triton and row_cost is not None and cnts:
+        row_cost["cnt"] = torch.cat(cnts)
     H = g = None
     if need_jac:
         H, g = _assemble(rows, blocks, per_pixel, (n_params, device, dtype), num_pairs)
@@ -347,8 +351,8 @@ def _group_torch(
         kw["ew"] = geo["ew"][rows["src"][group[0]]]
     w = rows["w"][group[0]] if "w" in rows else None
     if not need_jac:
-        c_rows = _row_terms_fn(compiled)(*args, **kw, need_jac=False)[0]
-        return c_rows if w is None else c_rows * w, None
+        c_rows, n_rows = _row_terms_fn(compiled)(*args, **kw, need_jac=False)
+        return (c_rows if w is None else c_rows * w), n_rows, None
     kw["ext"] = rows["ext"]
     out = _row_terms_fn(compiled, blocks=True)(*args, **kw, need_land=land is not None)
     if w is not None:
@@ -356,10 +360,10 @@ def _group_torch(
         # weight scales (as the Triton kernel's inv_n).
         out = [x if x is None or i == 1 else x * w.view(-1, *[1] * (x.dim() - 1))
                for i, x in enumerate(out)]  # fmt: skip
-    c_rows, _, Hb, gb, h_rows, ga_rows, Vt = out
+    c_rows, n_rows, Hb, gb, h_rows, ga_rows, Vt = out
     if land is not None:
         _landmark_group(land, rows, group, h_rows, ga_rows, Vt)
-    return c_rows, (Hb, gb)
+    return c_rows, n_rows, (Hb, gb)
 
 
 def _site_idx(geo, rows, sl):
