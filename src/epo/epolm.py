@@ -1976,6 +1976,8 @@ class EPOLM(EPO):
         A = torch.stack([torch.ones_like(x), x, y], -1)  # (N, P, 3)
         la = torch.log1p(a.clamp(min=-0.9).double())
         ok = pad & torch.isfinite(a) & torch.isfinite(la)
+        if hasattr(self, "free_mask"):
+            ok = ok & self.free_mask[:, None]
         la0 = torch.where(ok, la, torch.zeros_like(la))
         use = ok
         if h is not None and h.shape == a.shape:
@@ -4218,7 +4220,10 @@ class EPOLM(EPO):
                     self._fprefetch = InputPrefetch(self, size, fn=_feature_images)
             for k in range(1, anneal + 1):
                 o = dict(opts, huber_delta=huber_delta / 2**k)
-                need_proj = k == 1 and bool(self._depth_field) and "a" in params
+                depth_on = self._depth_free and o["schedule"] != "pose"
+                need_proj = (
+                    k == 1 and bool(self._depth_field) and "a" in params and depth_on
+                )
                 if need_proj:
                     o["keep_h"] = True
                 iters = min(max_num_iterations, total)
@@ -4229,7 +4234,7 @@ class EPOLM(EPO):
                 auc_time += dt
                 if need_proj:
                     h, self._last_h = getattr(self, "_last_h", None), None
-                    if h is None and self._depth_free and o["schedule"] != "pose":
+                    if h is None:
                         kw = {
                             "clamp_max": clamp_last / 2**k,
                             "huber_delta": o["huber_delta"],
@@ -4237,7 +4242,7 @@ class EPOLM(EPO):
                         }
                         h = self._jacobian(params, True, None, kw)[3]["h"]
                     self._project_depth_field(params["a"], h)  # once (depth_field)
-                if k == anneal > 1 and self._depth_field and "a" in params:
+                if k == anneal > 1 and self._depth_field and "a" in params and depth_on:
                     params = self._refit_depth(
                         params,
                         4 * clamp_last / 2**k,
