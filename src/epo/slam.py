@@ -361,16 +361,20 @@ class VGGTOmegaChunker:
         """Build EPO ``ff_data`` with centered integer-slice letterbox cropping of the square predictions."""
         res = self.wrapper.vggt_fixed_resolution
         entries = []
+        depth_conf = preds.get("depth_conf")
         for i, key in enumerate(keys):
             width, height = original_coords[i, -2:]
             scale = res / max(width, height)
             new_h, new_w = int(height * scale), int(width * scale)
             depth = np.asarray(preds["depth_map"][i]).squeeze()
-            conf = np.asarray(preds["depth_conf"][i]).squeeze()
             top = max((res - new_h) // 2, 0)
             left = max((res - new_w) // 2, 0)
             depth_out = depth[top : top + new_h, left : left + new_w]
-            conf_out = conf[top : top + new_h, left : left + new_w]
+            if depth_conf is None:
+                conf_out = None
+            else:
+                conf = np.asarray(depth_conf[i]).squeeze()
+                conf_out = conf[top : top + new_h, left : left + new_w]
             intr = preds["intrinsic"][i].copy()
             intr[0, 2] = width * scale / 2.0
             intr[1, 2] = height * scale / 2.0
@@ -392,15 +396,17 @@ class VGGTOmegaChunker:
 
         def _one(entry):
             key, path, hw, depth_out, conf_out, pose, intr, scale, coords = entry
-            return key, {
+            item = {
                 "image": load_img(path, hw, None),
                 "depth": torch.from_numpy(depth_out).float(),
-                "confidence": torch.from_numpy(conf_out).float(),
                 "pose": torch.from_numpy(pose).float(),
                 "intrinsic": torch.from_numpy(intr).float(),
                 "scale": scale,
                 "coords": torch.from_numpy(coords),
             }
+            if conf_out is not None:
+                item["confidence"] = torch.from_numpy(conf_out).float()
+            return key, item
 
         max_workers = min(8, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
