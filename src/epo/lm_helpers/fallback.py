@@ -269,6 +269,8 @@ def splice(Pm, Pp, anchors, spacing):
         if len(inl) < 3:
             return None, []
         T = _sim3(Pm, Pp, inl)
+        if not (np.isfinite(T[0]) and T[0] > 0):
+            return None, []
         new = []
         for n in anchors:
             R, Cc = apply_sim3(T, Pp[n])

@@ -135,7 +135,7 @@ def solve_deviation(
             break
         keep = new
     xs, xd = c_aft - c_aft.mean(0), c_bef - c_bef.mean(0)
-    s = float((xd * (xs @ R.T)).sum() / max((xs**2).sum(), 1e-12))
+    s = max(0.0, float((xd * (xs @ R.T)).sum() / max((xs**2).sum(), 1e-12)))
     t = c_bef.mean(0) - s * R @ c_aft.mean(0)
     rot = 0.0
     for k in keys:
@@ -1084,11 +1084,23 @@ class EPOOnline:
         why = []
         for name, (key, limit) in limits.items():
             dev = rec[key]
-            if dev[0] > limit[0] or dev[1] > limit[1]:
+            if not (
+                np.isfinite(dev[0])
+                and np.isfinite(dev[1])
+                and dev[0] <= limit[0]
+                and dev[1] <= limit[1]
+            ):
                 why.append(f"{name} {dev}")
         lo, hi = self.scale_gate
-        if not (lo <= rec["depth"][1] <= hi):
-            why.append(f"scale {rec['depth'][1]}")
+        f_min, f_med, f_max = rec["depth"]
+        if not (
+            np.isfinite(f_min)
+            and np.isfinite(f_med)
+            and np.isfinite(f_max)
+            and f_min > 0
+            and lo <= f_med <= hi
+        ):
+            why.append(f"scale {rec['depth']}")
         if why:
             rec.update(rejected=True, why="; ".join(why))
         return not why
@@ -1160,8 +1172,8 @@ class EPOOnline:
                 min_extent=floor,
             )
             rec["dev_block"] = solve_deviation(
-                {k: self.poses[k] for k in write},
-                {k: out[k] for k in write},
+                {k: self.poses[k] for k in block},
+                {k: out[k] for k in block},
                 min_extent=floor,
             )
             rec["depth"] = self._depth_stats(factor[k] for k in write)
@@ -1521,10 +1533,13 @@ class EPOOnline:
             R, t = relative(*c2w(poses[a]), *c2w(poses[a + 1]))
             seq.append(Edge(a, a + 1, R, t, 0.0))
             steps.append(np.linalg.norm(t))
-        sig = (0.005, 0.02 * float(np.median(steps)), 0.01)
+        sig_t = max(0.02 * float(np.median(steps)), 1e-6) if steps else 1e-6
+        sig = (0.005, sig_t, 0.01)
         out, w = optimize_sim3(poses, seq + self.loop_edges + [edge], sig)
-        if w[-1] <= 0.5:
-            return w[-1]
+        if not (np.isfinite(w[-1]) and w[-1] > 0.5):
+            return float(w[-1])
+        if not all(np.isfinite(T).all() and np.isfinite(s) and s > 0 for T, s in out):
+            return 0.0
         self.loop_edges.append(edge)
         ls = np.log([s for _, s in out])
         for e in self.loop_edges:
