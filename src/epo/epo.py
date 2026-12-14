@@ -2462,18 +2462,25 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         tot_edges = 0
         for image_name in names:
             edges_map = edges_maps[image_name]
-            if "confidence" in self.images[image_name] and self.use_depth_confidence:
+            if (
+                self.images[image_name].get("confidence") is not None
+                and self.use_depth_confidence
+            ):
                 confidence = self.images[image_name]["confidence"]
-                c_min, c_max = confidence.min(), confidence.max()
-                if float(c_max - c_min) <= 1e-8:
-                    # A constant finite confidence map carries no relative
-                    # ranking; keep its finite edges instead of normalizing to 0.
-                    valid_depth_mask = torch.isfinite(confidence)
+                finite = torch.isfinite(confidence)
+                if not bool(finite.any()):
+                    valid_depth_mask = finite
                 else:
-                    confidence = (confidence - c_min) / (c_max - c_min)
-                    valid_depth_mask = (confidence > confidence_threshold) & (
-                        ~torch.isnan(confidence)
-                    )
+                    fin_vals = confidence[finite]
+                    c_min, c_max = fin_vals.min(), fin_vals.max()
+                    if float(c_max - c_min) <= 1e-8:
+                        # A constant positive finite confidence map carries no
+                        # relative ranking; keep its finite edges (while keeping
+                        # an all-zero invalid-confidence sentinel masked out).
+                        valid_depth_mask = finite & (confidence > 0)
+                    else:
+                        norm = (confidence - c_min) / (c_max - c_min)
+                        valid_depth_mask = finite & (norm > confidence_threshold)
                 valid_edges_map = edges_map * valid_depth_mask.to(self.dtype)
                 valid_edges = (
                     valid_edges_map.squeeze().nonzero().flip(dims=(1, 0))

@@ -1467,7 +1467,7 @@ class ChunkedSfM:
         # the network's confidence goes into depths.pth; not set at construction,
         # where use_depth_confidence would also mask the edges
         for name, data in held.images.items():
-            if "confidence" in self.entries[name]:
+            if self.entries[name].get("confidence") is not None:
                 data["confidence"] = self.entries[name]["confidence"]
         summary = self.summary()
         held.timings = dict(

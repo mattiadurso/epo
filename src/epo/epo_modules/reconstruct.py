@@ -368,10 +368,13 @@ class ReconstructModule:
         without confidence, or in-memory data built without
         ``use_depth_confidence``): every finite positive depth then counts.
         """
-        if all("confidence" in d for d in self.images.values()):
-            return {n: d["confidence"] for n, d in self.images.items()}
-        if self.depths_path is None:
-            return {}
+        held = {
+            n: d["confidence"]
+            for n, d in self.images.items()
+            if d.get("confidence") is not None
+        }
+        if len(held) == len(self.images) or self.depths_path is None:
+            return held
         entries = {n: {"coords": d["coords"]} for n, d in self.images.items()}
         load_and_preprocess_depths(
             self.depths_path,

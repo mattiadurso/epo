@@ -321,3 +321,15 @@ def test_benchmark_depth_handles_missing_confidence(tmp_path, monkeypatch):
     assert res["abs_rel"] == pytest.approx(0.0)
     assert res["delta_105"] == pytest.approx(100.0)
     assert res["num_images"] == 1
+
+
+def test_mixed_confidence_in_memory_export_preserves_present_maps():
+    """One confidence-free image must not discard confidence on other images."""
+    epo = _Export()
+    # Image B has confidence 1.0 (< CONF=2.5); image A has no confidence.
+    epo.images["1/b.x.png"]["confidence"] = torch.ones(40, 64)
+    out = epo._dense_export("field")
+    assert int(out["1/a"]["depth"].count_nonzero()) == 48 * 64
+    assert int(out["1/b.x"]["depth"].count_nonzero()) == 0
+    assert "confidence" not in out["1/a"]
+    assert "confidence" in out["1/b.x"]
