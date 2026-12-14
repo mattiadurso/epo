@@ -614,3 +614,36 @@ def test_base_layout_radial_fold_lane_stays_finite(ext):
     assert torch.isfinite(l_tri["h"]).all() and torch.isfinite(l_tri["g"]).all()
     assert torch.allclose(H_tri, H_ref, atol=1e-4)
     assert torch.allclose(g_tri, g_ref, atol=1e-4)
+
+
+def test_simple_pinhole_omits_k1_from_lm_params():
+    """``SIMPLE_PINHOLE`` omits ``k1`` so ``HAS_K1=False`` in the Triton kernel."""
+    from types import SimpleNamespace
+
+    from epo.epolm import EPOLM, _camera_model_specs
+
+    lm = object.__new__(EPOLM)
+    lm._n_cam = 1
+    lm.intr_optim = {}
+    lm.grad_k = True
+    lm.intrinsics = SimpleNamespace(
+        k_params=torch.tensor([[64.0, 31.5, 31.5]]),
+        params=torch.zeros(1, 1),
+        image_to_tensor_idx={},
+        update_all_matrices=lambda: None,
+    )
+    lm._camera_geometry = lambda: (
+        torch.ones(1),
+        torch.ones(1),
+        torch.tensor([64.0]),
+        torch.tensor([64.0]),
+    )
+    lm._camera_crop_geometry = lambda: None
+    lm.lm_params = {"alpha": torch.zeros(1)}
+    specs = {"f": None, "cx": None, "cy": None, "k1": None, "k2": None}
+
+    lm._set_intrinsics(_camera_model_specs("SIMPLE_PINHOLE", specs))
+    assert "k1" not in lm.lm_params and "k2" not in lm.lm_params
+
+    lm._set_intrinsics(_camera_model_specs("SIMPLE_RADIAL", specs))
+    assert "k1" in lm.lm_params and "k2" not in lm.lm_params

@@ -783,13 +783,20 @@ class EPOLM(EPO):
         p = self.lm_params
         p["alpha"] = self.intrinsics.params.detach().reshape(-1).clone()
         p["c"] = K[:, 1:3].clone()
-        p["k1"] = torch.zeros_like(p["alpha"])
-        for c, v in given["k1"].items():
-            p["k1"][c] = v
-        # Without k2 the kernels compile the one-term model (no "k2" key).
+        # Without k1/k2 the kernels compile the pinhole / one-term path (no
+        # "k1"/"k2" key), keeping SIMPLE_PINHOLE bit-identical to upstream.
+        p.pop("k1", None)
         p.pop("k2", None)
-        if self.intr_optim["k2"] or any(v != 0 for v in given["k2"].values()):
-            p["k2"] = torch.zeros_like(p["k1"])
+        has_k2 = self.intr_optim["k2"] or any(v != 0 for v in given["k2"].values())
+        has_k1 = (
+            has_k2 or self.intr_optim["k1"] or any(v != 0 for v in given["k1"].values())
+        )
+        if has_k1:
+            p["k1"] = torch.zeros_like(p["alpha"])
+            for c, v in given["k1"].items():
+                p["k1"][c] = v
+        if has_k2:
+            p["k2"] = torch.zeros_like(p["alpha"])
             for c, v in given["k2"].items():
                 p["k2"][c] = v
         if not self.intr_optim["f"]:
@@ -2067,7 +2074,11 @@ class EPOLM(EPO):
         Alone, for an instance that holds a known lens and is exported without
         a solve: nothing else has written them then.
         """
-        self.lm_k1 = params["k1"].detach().clone()
+        self.lm_k1 = (
+            params["k1"].detach().clone()
+            if "k1" in params
+            else torch.zeros_like(params["alpha"])
+        )
         self.lm_k2 = params["k2"].detach().clone() if "k2" in params else None
         self._k1_on = bool((self.lm_k1 != 0).any()) or (
             self.lm_k2 is not None and bool((self.lm_k2 != 0).any())
@@ -2084,7 +2095,9 @@ class EPOLM(EPO):
         # call in a CUDA graph, where a device-to-host read is illegal.
         if not getattr(self, "_k1_on", False):
             return super().compute_edges_3D(batch_size)
-        k1 = self.lm_params["k1"]
+        k1 = self.lm_params.get("k1")
+        if k1 is None:
+            k1 = torch.zeros_like(self.lm_params["alpha"])
         edges = self.edges_padded.params
         cams = self.images_cams_ids[:, 1]
         k = self.intrinsics.k_params[cams]
