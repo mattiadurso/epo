@@ -2018,15 +2018,21 @@ class EPOLM(EPO):
         zero = torch.zeros(self.n_cam_params, dtype=torch.float64, device=self.device)
         lam = 1e-3
         self._photo_stage(params, clamp_max, chunk_rows)
-        cost, _, _, land = self._jacobian(params, True, None, kw)
+        prev_rc = {}
+        cost, _, _, land = self._jacobian(params, True, prev_rc, kw)
         for _ in range(iters):
+            base_active = self._active_rows(prev_rc)
             floor = 1e-5 * land["h"].max().clamp(min=1e-30)
             dl = -land["g"] / (land["h"] * (1 + lam) + floor)
             cand = self._retract(params, (zero, dl))
             row_cost = {}
             c_new = self._evaluate(cand, False, row_cost=row_cost, **kw)[0]
-            if float(c_new) < float(cost):
-                params, lam = cand, max(lam / 10, 1e-6)
+            bad = self._infeasible(cand, row_cost, base_active, check_depth=True)
+            if bad is not None:
+                c_new = torch.where(bad, c_new.new_full((), float("inf")), c_new)
+            c_val = float(c_new)
+            if math.isfinite(c_val) and c_val < float(cost):
+                params, lam, prev_rc = cand, max(lam / 10, 1e-6), row_cost
                 # The Jacobian pass reuses the trial point's row costs, as
                 # the LM loop's _refresh does.
                 cost, _, _, land = self._jacobian(params, True, row_cost, kw)
@@ -2111,12 +2117,46 @@ class EPOLM(EPO):
     # ------------------------------------------------------------------
     # LM loop
     # ------------------------------------------------------------------
-    def _infeasible(self, cand, row_cost=None, base_active=None):
-        """Device scalar bool: ``cand`` has non-positive focal or empties a live row."""
+    def _active_rows(self, row_cost):
+        """Boolean mask of positive-weight rows with at least one valid observation."""
+        if not row_cost or "cnt" not in row_cost:
+            return None
+        active = row_cost["cnt"] > 0
+        rows = getattr(self, "_rows", None)
+        w = rows.get("w") if isinstance(rows, dict) else None
+        if w is not None:
+            active = active & (w > 0)
+        return active
+
+    def _infeasible(self, cand, row_cost=None, base_active=None, check_depth=False):
+        """Device scalar bool: ``cand`` has non-positive focal/depth or empties a live row."""
         bad = None
         if "alpha" in cand:
             a = cand["alpha"]
             bad = ~(a.isfinite() & (1.0 + a > 0)).all()
+        if check_depth and getattr(self, "pad_masks", None) is not None:
+            pad = self.pad_masks.params
+            if getattr(self, "free_mask", None) is not None:
+                pad = pad & self.free_mask[:, None]
+            z = self.sampled_depth.depth
+            live_z = pad & (z > 0)
+            zp = None
+            if "a" in cand:
+                zp = z * (1.0 + cand["a"])
+            elif "ab" in cand:
+                ab = cand["ab"]
+                zp = z * (1.0 + ab[:, 0:1]) + ab[:, 1:2]
+            if zp is not None:
+                # Reject any non-finite corrected depth or any free image whose
+                # majority of live edges collapse to non-positive depth
+                # (median(1 + a) <= 0), without letting a single outlier edge
+                # veto a global line-search step.
+                n_live = live_z.sum(1)
+                n_nonpos = (live_z & (zp <= 0.0)).sum(1)
+                bad_d = (live_z & ~torch.isfinite(zp)).any() | (
+                    (n_live > 0) & (2 * n_nonpos >= n_live)
+                ).any()
+                bad = bad_d if bad is None else (bad | bad_d)
         if base_active is not None and row_cost and "cnt" in row_cost:
             dropped = (base_active & (row_cost["cnt"] == 0)).any()
             bad = dropped if bad is None else (bad | dropped)
@@ -2133,6 +2173,7 @@ class EPOLM(EPO):
         reads=None,
         s_max=64.0,
         base_active=None,
+        check_depth=False,
     ):
         """Geometric search of the step length along ``delta``.
 
@@ -2165,9 +2206,17 @@ class EPOLM(EPO):
             s_max = fs.get("s_max", 1.0)
 
         def evaluate(sc):
-            if base_active is None:
+            if base_active is None and not check_depth:
                 return self._probe(params, delta, sc, cost_kw, graph)
-            return self._probe(params, delta, sc, cost_kw, graph, base_active)
+            return self._probe(
+                params,
+                delta,
+                sc,
+                cost_kw,
+                graph,
+                base_active=base_active,
+                check_depth=check_depth,
+            )
 
         best_s = scale
         while best_s > s_max and best_s > 1 / 64:
@@ -2200,7 +2249,16 @@ class EPOLM(EPO):
                     break
         return best_p, best_c, best_s, best_r, (bc, c0)
 
-    def _probe(self, params, delta, scale, cost_kw, graph=None, base_active=None):
+    def _probe(
+        self,
+        params,
+        delta,
+        scale,
+        cost_kw,
+        graph=None,
+        base_active=None,
+        check_depth=False,
+    ):
         """The candidate ``scale`` along ``delta``: ``(params, cost, row
         costs)`` (the last as ``lm_system``'s ``row_cost``).
 
@@ -2219,7 +2277,7 @@ class EPOLM(EPO):
             cost, c, cnt = out[len(keys) :]
             row_cost = {"c": c, "cnt": cnt}
             cand = dict(zip(keys, out, strict=False))
-        bad = self._infeasible(cand, row_cost, base_active)
+        bad = self._infeasible(cand, row_cost, base_active, check_depth=check_depth)
         if bad is not None:
             cost = torch.where(bad, cost.new_full((), float("inf")), cost)
         return cand, cost, row_cost
@@ -2431,26 +2489,35 @@ class EPOLM(EPO):
         state["defer"] = opts["line_search"]
         delta = self._direction(state, active, depth_active)
         prev = state.get("probe")
-        base_active = prev["cnt"] > 0 if prev and "cnt" in prev else None
+        base_active = self._active_rows(prev)
         if opts["line_search"]:
             # The rows and inputs do not change within an iteration: one
             # walk of them keys this iteration's probe and Jacobian graphs.
             reads = state["reads"] = self._reads_key()
             args = (state["params"], delta, state["cost"], state["scale"], cost_kw)
             found = self._line_search(
-                *args, state.pop("check", None), reads, base_active=base_active
+                *args,
+                state.pop("check", None),
+                reads,
+                base_active=base_active,
+                check_depth=depth_active,
             )
             if found is None:
                 state["eager"] = True
                 delta = self._direction(state, active, depth_active)
                 found = self._line_search(
-                    *args[:1], delta, *args[2:], reads=reads, base_active=base_active
+                    *args[:1],
+                    delta,
+                    *args[2:],
+                    reads=reads,
+                    base_active=base_active,
+                    check_depth=depth_active,
                 )
             cand, cost_new, state["scale"], probe, (c_new, c_old) = found
         else:
             cand, probe = self._retract(state["params"], delta), {}
             cost_new = self._evaluate(cand, False, row_cost=probe, **cost_kw)[0]
-            bad = self._infeasible(cand, probe, base_active)
+            bad = self._infeasible(cand, probe, base_active, check_depth=depth_active)
             if bad is not None:
                 cost_new = torch.where(
                     bad, cost_new.new_full((), float("inf")), cost_new
@@ -2731,21 +2798,34 @@ class EPOLM(EPO):
                 rc = {}
                 cost = float(self._evaluate(p, False, row_cost=rc, **kw)[0])
                 bad = self._infeasible(p, rc)
-                if not math.isfinite(cost) or (bad is not None and bool(bad.item())):
+                feasible = math.isfinite(cost) and not (
+                    bad is not None and bool(bad.item())
+                )
+                has_support = True
+                if not feasible:
                     cost = float("inf")
-                elif (cnt := rc.get("cnt")) is not None and huber_max > 0.0:
-                    empty = cnt == 0
-                    if bool(empty.any().item()):
-                        rows = getattr(self, "_rows", None)
-                        w = rows.get("w") if isinstance(rows, dict) else None
-                        n_empty = (
-                            float(w[empty].double().sum().item())
-                            if w is not None
-                            else float(empty.sum().item())
-                        )
-                        cost += n_empty * huber_max / self.num_pairs
-                if best is None or cost < best[0]:
-                    best = (cost, i)
+                    has_support = False
+                elif (cnt := rc.get("cnt")) is not None:
+                    rows = getattr(self, "_rows", None)
+                    w = rows.get("w") if isinstance(rows, dict) else None
+                    pos_w = (
+                        w > 0
+                        if w is not None
+                        else torch.ones_like(cnt, dtype=torch.bool)
+                    )
+                    has_support = bool(((cnt > 0) & pos_w).any().item())
+                    if huber_max > 0.0:
+                        empty = (cnt == 0) & pos_w
+                        if bool(empty.any().item()):
+                            n_empty = (
+                                float(w[empty].double().sum().item())
+                                if w is not None
+                                else float(empty.sum().item())
+                            )
+                            cost += n_empty * huber_max / self.num_pairs
+                key = (not feasible, not has_support, cost)
+                if best is None or key < best[0]:
+                    best = (key, i)
         finally:
             if keep is not None:
                 pad.copy_(keep)

@@ -259,3 +259,74 @@ def test_lm_system_populates_row_counts_torch():
             row_cost=rc,
         )
         assert rc["cnt"].tolist() == expected
+
+
+def test_zero_weight_row_does_not_veto_valid_step():
+    """Dropping a zero-weight top-up row must not block a genuine LM improvement."""
+    lm, p = _three_cam_lm(31, 32)
+    p["t"][:, 0] = torch.tensor([0.0, 0.0, -31.9999]) / 64.0
+    lm.sampled_depth.depth[0] = 1.06
+    lm.sampled_depth.depth[2] = 2.0
+    lm._rows["w"] = torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+    lm.num_pairs = 2
+    opts = {
+        "huber_delta": 0.5,
+        "chunk_rows": 64,
+        "schedule": "pose",
+        "fix_first_pose": True,
+        "lambda_init": 0.1,
+        "lambda_max": 1e5,
+        "lambda_min": 1e-6,
+        "lambda_update": True,
+        "line_search": True,
+        "rtol": 1e-4,
+    }
+    _, _, _ = lm._run_stage(p, 3.0, 0, 0, 1, (None, None, 10), **opts)
+    assert lm.loss_list[-1] < 1.74
+
+
+def test_refit_depth_and_joint_step_reject_nonpositive_depth():
+    """Both ``_refit_depth`` and joint LM reject negative corrected depths."""
+    lm, p = _three_cam_lm(30, 28)
+    p["t"][:, 0] = torch.tensor([0.0, -0.5, -0.5]) / 64.0
+    q = lm._refit_depth(p, 3.0, 0.5, 64, iters=3)
+    assert float((1.0 + q["a"]).min()) > 0.0
+    assert _row_counts(lm, q) == [62] * 6
+
+    # One surviving edge cannot mask 61 negative depth corrections in joint LM.
+    lm2, p2 = _three_cam_lm(30, 28)
+    p2["t"][:, 0] = torch.tensor([0.0, -0.5, -0.5]) / 64.0
+    for i, col in enumerate((50, 49, 49)):
+        lm2.edges_padded.params[i, -1, 0] = float(col)
+        lm2.sampled_depth.depth[i, -1] = 0.5
+        em = torch.zeros(64, 64)
+        for pt in lm2.edges_padded.params[i]:
+            em[int(pt[1]), int(pt[0])] = 1.0
+        lm2.dt_fields.params[i, 0] = compute_distance_field(em, device="cpu")
+    lm2._fixed_poses = True
+    opts = {
+        "huber_delta": 0.5,
+        "chunk_rows": 64,
+        "schedule": "joint",
+        "fix_first_pose": True,
+        "lambda_init": 0.1,
+        "lambda_max": 1e5,
+        "lambda_min": 1e-6,
+        "lambda_update": True,
+        "line_search": True,
+        "rtol": 1e-4,
+    }
+    out, _, _ = lm2._run_stage(p2, 3.0, 0, 0, 1, (None, None, 10), **opts)
+    assert float((1.0 + out["a"]).min()) > 0.0
+
+
+def test_select_start_prefers_live_saturated_start_over_empty_start():
+    """A saturated live start beats a completely empty start despite fp32 rounding."""
+    lm, live = _three_cam_lm(30, 20)
+    live["t"][:, 0] = torch.tensor([0.0, 0.0, 10.0]) / 64.0
+    lm.pad_masks.params[:, 7:] = False
+    blank = {k: v.clone() for k, v in live.items()}
+    blank["t"][:, 0] = torch.tensor([0.0, 100.0, -100.0])
+    kw = {"clamp_max": 3.0, "huber_delta": 0.5, "chunk_rows": 64}
+    assert lm._select_start([blank, live], kw, mutual=None) is live
+    assert lm._select_start([live, blank], kw, mutual=None) is live
