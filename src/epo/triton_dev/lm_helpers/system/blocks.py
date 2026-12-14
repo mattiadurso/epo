@@ -79,8 +79,9 @@ def _blocks_kernel(  # noqa: PLR0913
     bin_ptr, live_ptr, site_ptr, n_site, maps_ptr, srcf_ptr, ftgt_ptr, fsc_ptr,
     fidx_ptr, fnidx_ptr, K, cutoff, Hf, Wf, P, Hc, Wc, clamp_max, huber_delta,
     min_depth, obuf_ptr, ew_ptr, ph_ptr, pw_ptr,
-    BLOCK_P: tl.constexpr, NEED_LAND: tl.constexpr, HAS_K2: tl.constexpr,
-    EXT: tl.constexpr, VW: tl.constexpr, HAS_BIN: tl.constexpr, KF: tl.constexpr,
+    BLOCK_P: tl.constexpr, NEED_LAND: tl.constexpr, HAS_K1: tl.constexpr,
+    HAS_K2: tl.constexpr, EXT: tl.constexpr, VW: tl.constexpr, HAS_BIN: tl.constexpr,
+    KF: tl.constexpr,
     HAS_LIVE: tl.constexpr, SITE: tl.constexpr, FEAT: tl.constexpr, C: tl.constexpr,
     HAS_LIST: tl.constexpr, HAS_EW: tl.constexpr, PHOTO: tl.constexpr, PHOTO_W: tl.constexpr,
 ):  # fmt: skip
@@ -235,7 +236,7 @@ def _blocks_kernel(  # noqa: PLR0913
                 g1x, g1y, keep, u, v, aspt, xn, yn, r2t, st, k1t, k2t, ft, Zs,
                 xt0, xt1, r00, r01, r02, r10, r11, r12, r20, r21, r22, dx, dy,
                 dz, xs0, xs1, xs2, r2s, k1s, k2s, alpha_s, alpha_t, cxt, cyt,
-                fs, fsy, HAS_K2, EXT,
+                fs, fsy, HAS_K1, HAS_K2, EXT,
             )  # fmt: skip
             (
                 d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13,
@@ -244,7 +245,7 @@ def _blocks_kernel(  # noqa: PLR0913
                 g1x * 0.0, g2y, keep, u, v, aspt, xn, yn, r2t, st, k1t, k2t, ft,
                 Zs, xt0, xt1, r00, r01, r02, r10, r11, r12, r20, r21, r22, dx,
                 dy, dz, xs0, xs1, xs2, r2s, k1s, k2s, alpha_s, alpha_t, cxt,
-                cyt, fs, fsy, HAS_K2, EXT,
+                cyt, fs, fsy, HAS_K1, HAS_K2, EXT,
             )  # fmt: skip
             ca = dr_dz * z * keep
             ca2 = dr_dz2 * z * keep
@@ -329,7 +330,7 @@ def _blocks_kernel(  # noqa: PLR0913
                 gx, gy, keep, u, v, aspt, xn, yn, r2t, st, k1t, k2t, ft, Zs,
                 xt0, xt1, r00, r01, r02, r10, r11, r12, r20, r21, r22, dx, dy,
                 dz, xs0, xs1, xs2, r2s, k1s, k2s, alpha_s, alpha_t, cxt, cyt,
-                fs, fsy, HAS_K2, EXT,
+                fs, fsy, HAS_K1, HAS_K2, EXT,
             )  # fmt: skip
             # dr/da = dr/dz' * dz'/da = dr_dz * z. Each edge has its own scale,
             # so this column goes to the landmark storage, never into the
@@ -599,7 +600,8 @@ def lm_rows_blocks_triton(  # noqa: PLR0913
         alpha_s if ew is None else ew.contiguous(),
         alpha_s if ph is None else ph.contiguous(),
         alpha_s if pw is None else pw.contiguous(), BLOCK_P=block_p, NEED_LAND=need,
-        HAS_K2=k2_s is not None, EXT=ext, VW=11 if ext else 8,
+        HAS_K1=k1_s is not None, HAS_K2=k2_s is not None, EXT=ext,
+        VW=11 if ext else 8,
         HAS_BIN=bins is not None, KF=n_fields, HAS_LIVE=live is not None,
         SITE=site is not None, FEAT=feat is not None, C=_feat_channels(feat),
         HAS_LIST=_feat_list(feat), HAS_EW=ew is not None, PHOTO=ph is not None,

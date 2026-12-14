@@ -306,7 +306,7 @@ def _columns(  # noqa: PLR0913
     gx, gy, keep, u, v, aspt, xn, yn, r2t, st, k1t, k2t, ft, Zs, xt0, xt1,
     r00, r01, r02, r10, r11, r12, r20, r21, r22, dx, dy, dz, xs0, xs1, xs2,
     r2s, k1s, k2s, alpha_s, alpha_t, cxt, cyt, fs, fsy,
-    HAS_K2: tl.constexpr, EXT: tl.constexpr,
+    HAS_K1: tl.constexpr, HAS_K2: tl.constexpr, EXT: tl.constexpr,
 ):  # fmt: skip
     """The Jacobian columns of one field sample ``(gx, gy)`` (its pixel
     gradient ``dr/d(u, v)``) at the geometry of :func:`_project`.
@@ -382,26 +382,13 @@ def _columns(  # noqa: PLR0913
     c13 = g2 * keep
     c14 = da_t * keep
     c15 = dk_t * keep
-    if EXT:
-        # k2 columns are r^2 times the k1 ones. The source principal point
-        # moves the distorted ray by -(dcx / fs, dcy / fsy), mapped to the
-        # undistorted ray by (I - a p p^T) / ss, a = 2 s' / (ss + 2 s'
-        # r^2); the target's moves the pixel itself (lm_helpers.residuals).
-        a_s = 2.0 * sps * inv
-        cpp = -1.0 / (ss * fs)
-        cpy = -1.0 / (ss * fsy)
-        e0 = -gxs * r2s * r2s * inv * keep
-        e1 = cpp * (xs2 * s0 - a_s * dx * gxs) * keep
-        e2 = cpy * (xs2 * s1 - a_s * dy * gxs) * keep
-        e3 = ft * r2t * r2t * gp * keep
-        e4 = gx * keep
-        e5 = gy * keep
-        # A select after the products: an invalid edge almost on the target's
-        # centre plane has infinite terms (r2t^2; with a k2, st), and inf * 0
-        # = NaN would poison its row's block (lm_helpers.residuals selects
-        # too). Only in this layout, where it was met: the base layout has no
-        # r2t^2 term (its st can still overflow with a k2: never met), and
-        # its kernel's sums move at round-off with any change of its code.
+    if EXT or HAS_K1:
+        # A select after the products: an invalid edge near the target's centre
+        # plane (EXT) or at a radial fold where 1 + k1 * r_d^2 == 0 (HAS_K1)
+        # can produce infinite/NaN terms, and inf * 0 = NaN would poison its
+        # row's block (lm_helpers.residuals selects too). Gated out when both
+        # EXT and HAS_K1 are False so the SIMPLE_PINHOLE kernel stays
+        # bit-identical (its sums move at round-off with any code change).
         ok = keep != 0.0
         dr_dz = tl.where(ok, dr_dz, 0.0)
         c0 = tl.where(ok, c0, 0.0)
@@ -420,12 +407,20 @@ def _columns(  # noqa: PLR0913
         c13 = tl.where(ok, c13, 0.0)
         c14 = tl.where(ok, c14, 0.0)
         c15 = tl.where(ok, c15, 0.0)
-        e0 = tl.where(ok, e0, 0.0)
-        e1 = tl.where(ok, e1, 0.0)
-        e2 = tl.where(ok, e2, 0.0)
-        e3 = tl.where(ok, e3, 0.0)
-        e4 = tl.where(ok, e4, 0.0)
-        e5 = tl.where(ok, e5, 0.0)
+    if EXT:
+        # k2 columns are r^2 times the k1 ones. The source principal point
+        # moves the distorted ray by -(dcx / fs, dcy / fsy), mapped to the
+        # undistorted ray by (I - a p p^T) / ss, a = 2 s' / (ss + 2 s'
+        # r^2); the target's moves the pixel itself (lm_helpers.residuals).
+        a_s = 2.0 * sps * inv
+        cpp = -1.0 / (ss * fs)
+        cpy = -1.0 / (ss * fsy)
+        e0 = tl.where(ok, -gxs * r2s * r2s * inv * keep, 0.0)
+        e1 = tl.where(ok, cpp * (xs2 * s0 - a_s * dx * gxs) * keep, 0.0)
+        e2 = tl.where(ok, cpy * (xs2 * s1 - a_s * dy * gxs) * keep, 0.0)
+        e3 = tl.where(ok, ft * r2t * r2t * gp * keep, 0.0)
+        e4 = tl.where(ok, gx * keep, 0.0)
+        e5 = tl.where(ok, gy * keep, 0.0)
     else:
         e0 = keep * 0.0
         e1 = e0
