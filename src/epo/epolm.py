@@ -2720,6 +2720,11 @@ class EPOLM(EPO):
             on = self._prepare_start_fields(cands, kw)
             if pad is not None:
                 pad.copy_(self._common_start_mask(cands, mutual, on))
+            c_max = float(kw.get("clamp_max", 0.0))
+            delta = float(kw.get("huber_delta", 0.0))
+            huber_max = (
+                0.5 * c_max * c_max if c_max <= delta else delta * (c_max - 0.5 * delta)
+            )
             for i, p in enumerate(cands):
                 if on is not None:
                     self._on["bins"] = on["bins"][i]
@@ -2728,15 +2733,19 @@ class EPOLM(EPO):
                 bad = self._infeasible(p, rc)
                 if not math.isfinite(cost) or (bad is not None and bool(bad.item())):
                     cost = float("inf")
-                cnt = rc.get("cnt")
-                live = (
-                    -1
-                    if not math.isfinite(cost)
-                    else (0 if cnt is None else int((cnt > 0).sum().item()))
-                )
-                key = (-live, cost)
-                if best is None or key < best[0]:
-                    best = (key, i)
+                elif (cnt := rc.get("cnt")) is not None and huber_max > 0.0:
+                    empty = cnt == 0
+                    if bool(empty.any().item()):
+                        rows = getattr(self, "_rows", None)
+                        w = rows.get("w") if isinstance(rows, dict) else None
+                        n_empty = (
+                            float(w[empty].double().sum().item())
+                            if w is not None
+                            else float(empty.sum().item())
+                        )
+                        cost += n_empty * huber_max / self.num_pairs
+                if best is None or cost < best[0]:
+                    best = (cost, i)
         finally:
             if keep is not None:
                 pad.copy_(keep)

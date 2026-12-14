@@ -209,6 +209,36 @@ def test_line_search_ignores_nan_and_respects_s_max():
     ok_cand = {"val": 1.0, "alpha": torch.zeros(1)}
     assert lm._select_start([nan_cand, ok_cand], {}, mutual=None) is ok_cand
 
+    # Empty rows are scored at huber(clamp_max) rather than lexicographically,
+    # so 1 empty fringe row does not override a much lower cost on many pairs.
+    lm.num_pairs = 100
+    lm._rows = {}
+
+    def _eval_with_cnt(p, *a, row_cost=None, **kw):
+        if row_cost is not None:
+            row_cost["cnt"] = p["cnt"]
+        return torch.tensor(p["val"]), None, None, None
+
+    lm._evaluate = _eval_with_cnt
+    kw = {"clamp_max": 3.0, "huber_delta": 0.5}  # huber_max = 1.375 -> +0.01375
+    fringe_better = {
+        "val": 1.50,
+        "cnt": torch.tensor([0] + [10] * 199),
+        "alpha": torch.zeros(1),
+    }
+    full_worse = {
+        "val": 1.60,
+        "cnt": torch.tensor([10] * 200),
+        "alpha": torch.zeros(1),
+    }
+    assert lm._select_start([full_worse, fringe_better], kw, mutual=None) is (
+        fringe_better
+    )
+    # Conversely, if all rows empty out, the Huber ceiling penalty exceeds a
+    # moderate live cost so the all-empty start cannot win at 0.0.
+    all_empty = {"val": 0.0, "cnt": torch.zeros(200), "alpha": torch.zeros(1)}
+    assert lm._select_start([all_empty, full_worse], kw, mutual=None) is full_worse
+
 
 def test_lm_system_populates_row_counts_torch():
     """Torch ``lm_system`` fills ``row_cost['cnt']`` for both cost and Jac passes."""
