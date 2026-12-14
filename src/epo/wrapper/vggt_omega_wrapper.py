@@ -194,6 +194,7 @@ def _use_fused_blocks(
     sage: bool,
     min_tokens: int = 8192,
     layers_pkg: str = "vggt_omega.models.layers",
+    in_place_register_blocks: bool = True,
 ) -> None:
     """Run the transformer blocks' non-matrix work in fused Triton passes,
     bit-identical to PyTorch's (:mod:`triton_dev.wrapper.vggt_omega_fused`).
@@ -213,6 +214,11 @@ def _use_fused_blocks(
     ``sage``, PyTorch's SDPA otherwise) is the one the unfused model runs.
     Anything outside that contract (no autocast, other dtypes or layouts,
     training mode) takes the original path.
+    ``in_place_register_blocks`` adds :func:`_use_in_place_register_blocks`.
+    Turn it off to observe the aggregator's per-block states (method wrappers
+    or kept references to a frame block's output): that path skips wrappers
+    installed before it on register blocks and overwrites the frame block's
+    output in place.
     """
     import importlib
 
@@ -325,7 +331,8 @@ def _use_fused_blocks(
         attn.compute_attention = compute_attention
 
     agg = model.aggregator
-    _use_in_place_register_blocks(agg)
+    if in_place_register_blocks:
+        _use_in_place_register_blocks(agg)
     patch_blocks = getattr(getattr(agg, "patch_embed", None), "blocks", ())
     groups = (
         (patch_blocks, False),
@@ -363,6 +370,9 @@ def _use_in_place_register_blocks(agg) -> None:
     is written over the first ``patch_token_start`` tokens of each frame of
     ``tokens``, which is the frame block's fresh output and not used again,
     except at a cached (tap) index, which keeps the module's path. Same values.
+    Not for callers that observe per-block states: on register blocks it skips
+    any ``_run_inter_frame_attention_block`` wrapper installed before it, and it
+    changes the frame block's output in place.
     """
     original = agg._run_inter_frame_attention_block
     pts = agg.patch_token_start
