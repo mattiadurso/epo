@@ -247,3 +247,77 @@ def test_export_rejects_bad_options_before_clearing_the_folder(tmp_path, kwargs)
     with pytest.raises(ValueError, match="depth_refit"):
         _Export().to_colmap(str(tmp_path), **kwargs)
     assert (tmp_path / "keep.txt").exists()
+
+
+def test_chunked_export_handles_missing_confidence(tmp_path, monkeypatch):
+    """ChunkedSfM.export skips copying confidence when absent from ff entries."""
+    from types import SimpleNamespace
+
+    import epo.chunks as chunks_mod
+
+    held = SimpleNamespace(
+        images={"a.png": {}, "b.png": {}},
+        lm_params={},
+        _write_back_lens=lambda _p: None,
+        to_colmap=lambda out, **kw: os.makedirs(out, exist_ok=True),
+    )
+    monkeypatch.setattr(chunks_mod.EPOLM, "from_ff", staticmethod(lambda *a, **k: held))
+
+    sfm = object.__new__(chunks_mod.ChunkedSfM)
+    sfm.device = "cpu"
+    sfm.keys = ["a.png", "b.png"]
+    sfm.entries = {
+        "a.png": {"depth": torch.ones(4, 4)},
+        "b.png": {"depth": torch.ones(4, 4), "confidence": torch.full((4, 4), 3.0)},
+    }
+    sfm.info = {}
+    sfm.camera = None
+    sfm.epo_kwargs = {}
+    sfm.summary = lambda: {"timings": {"solve": 0.1}}
+
+    out = tmp_path / "chunk_out"
+    sfm.export(str(out))
+    assert "confidence" not in held.images["a.png"]
+    assert "confidence" in held.images["b.png"]
+    assert (out / "large.json").is_file()
+
+
+def test_benchmark_depth_handles_missing_confidence(tmp_path, monkeypatch):
+    """_resize_pred and eval_scene_depth keep all valid pixels without confidence."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    bench_path = os.path.join(
+        os.path.dirname(__file__), "..", "benchmark", "benchmark_depth.py"
+    )
+    spec = importlib.util.spec_from_file_location("benchmark_depth", bench_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    entry = {"depth": torch.full((8, 12), 2.0)}
+    d, c = mod._resize_pred(entry, (16, 24))
+    assert d.shape == (16, 24) and c is None
+
+    entry_lb = {"depth": torch.full((12, 12), 2.0), "letterbox_box": [0, 2, 12, 8]}
+    d_lb, c_lb = mod._resize_pred(entry_lb, (16, 24))
+    assert d_lb.shape == (16, 24) and c_lb is None
+
+    depths_pth = tmp_path / "depths.pth"
+    torch.save({"frame0": entry}, depths_pth)
+    gt_dir = tmp_path / "gt"
+    gt_dir.mkdir()
+    np.save(gt_dir / "frame0.npy", np.full((16, 24), 4.0, dtype=np.float32))
+
+    monkeypatch.setattr(mod, "scene_scale", lambda *a, **k: 2.0)
+    monkeypatch.setattr(
+        mod.pycolmap,
+        "Reconstruction",
+        lambda _p: SimpleNamespace(images={1: SimpleNamespace(name="frame0.png")}),
+    )
+    res = mod.eval_scene_depth(
+        tmp_path / "pred", depths_pth, tmp_path / "gt_m", gt_dir, eval_long_side=0
+    )
+    assert res["cov"] == pytest.approx(100.0)
+    assert res["abs_rel"] == pytest.approx(0.0)
+    assert res["delta_105"] == pytest.approx(100.0)
+    assert res["num_images"] == 1
