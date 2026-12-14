@@ -331,12 +331,12 @@ def _forward_shell():
 )
 def test_forward_anneal1_h_wiring_and_fallback_guards(case):
     """``forward`` sets ``keep_h`` only on ``k == 1``, reuses ``_last_h`` when
-    present, falls back to ``_jacobian`` only if depth is free and active, and
-    skips landmark allocation for ``schedule='pose'`` or frozen depth."""
+    present, falls back to ``_jacobian`` when missing, and skips depth
+    projection and refitting for ``schedule='pose'`` or frozen depth."""
     lm = _forward_shell()
     lm._depth_free = case != "frozen_depth"
     h_cached, h_fallback = torch.ones(2, 80), torch.full((2, 80), 2.0)
-    jac_calls, seen_h, keep_flags = [], [], []
+    jac_calls, seen_h, refit_calls, keep_flags = [], [], [], []
 
     def run_stage(p, clamp, stage, step, iters, auc, **o):
         keep_flags.append(bool(o.get("keep_h")))
@@ -350,6 +350,7 @@ def test_forward_anneal1_h_wiring_and_fallback_guards(case):
 
     lm._run_stage, lm._jacobian = run_stage, jacobian
     lm._project_depth_field = lambda a, h=None: seen_h.append(h)
+    lm._refit_depth = lambda p, *a: (refit_calls.append(a), p)[1]
 
     lm.forward(
         clamp_max=(3.0,), huber_delta=0.5, fine_edges=None, mutual_check=None,
@@ -358,14 +359,33 @@ def test_forward_anneal1_h_wiring_and_fallback_guards(case):
         depth_field="affine",
         schedule="pose" if case == "pose_schedule" else "depth_last",
     )  # fmt: skip
-    assert keep_flags == [True, False] and len(seen_h) == 1 and lm._last_h is None
+    assert lm._last_h is None
     if case == "cached":
-        assert seen_h[0] is h_cached and jac_calls == []
+        assert keep_flags == [True, False] and len(seen_h) == 1
+        assert seen_h[0] is h_cached and jac_calls == [] and len(refit_calls) == 1
     elif case == "fallback":
+        assert keep_flags == [True, False] and len(seen_h) == 1
         assert seen_h[0] is h_fallback and len(jac_calls) == 1
         assert jac_calls[0][0] is True and jac_calls[0][1]["clamp_max"] == 1.5
+        assert len(refit_calls) == 1
     else:
-        assert seen_h[0] is None and jac_calls == []
+        assert keep_flags == [False, False]
+        assert seen_h == [] and jac_calls == [] and refit_calls == []
+
+
+def test_project_depth_field_preserves_fixed_images():
+    """Frozen images (``free_mask == False``) must not be modified in place."""
+    xy, _ = _grid_edges(2, 80, seed=21)
+    pad = torch.ones(2, 80, dtype=torch.bool)
+    lm = _shell(xy, pad)
+    lm.free_mask = torch.tensor([False, True])
+    a = torch.zeros(2, 80)
+    a[0, ::2] = 0.44
+    a[1, ::2] = 0.44
+    a0 = a.clone()
+    lm._project_depth_field(a)
+    assert torch.equal(a[0], a0[0])
+    assert not torch.equal(a[1], a0[1])
 
 
 @cuda
