@@ -86,17 +86,23 @@ def _load_gt_depth(gt_depths_dir: str | Path, stem: str) -> np.ndarray | None:
 
 def _resize_pred(
     entry: dict, target_hw: tuple[int, int]
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Resize predicted depth & confidence to ``target_hw``, respecting ``letterbox_box``."""
     d = entry["depth"].float()[None, None]
-    c = entry["confidence"].float()[None, None]
+    c = (
+        entry["confidence"].float()[None, None]
+        if entry.get("confidence") is not None
+        else None
+    )
     if "letterbox_box" in entry:
         d = crop_letterbox_map(d, entry["letterbox_box"], target_hw)
-        c = crop_letterbox_map(c, entry["letterbox_box"], target_hw, fill=0.0)
+        if c is not None:
+            c = crop_letterbox_map(c, entry["letterbox_box"], target_hw, fill=0.0)
     else:
         d = F.interpolate(d, size=target_hw, mode="bilinear", align_corners=False)
-        c = F.interpolate(c, size=target_hw, mode="bilinear", align_corners=False)
-    return d[0, 0].numpy(), c[0, 0].numpy()
+        if c is not None:
+            c = F.interpolate(c, size=target_hw, mode="bilinear", align_corners=False)
+    return d[0, 0].numpy(), None if c is None else c[0, 0].numpy()
 
 
 def eval_scene_depth(
@@ -146,7 +152,9 @@ def eval_scene_depth(
 
         pred_d, pred_c = _resize_pred(depths[stem], target_hw)
         pred_d = pred_d * scale
-        valid = valid_gt & np.isfinite(pred_d) & (pred_d > 0) & (pred_c >= conf_thres)
+        valid = valid_gt & np.isfinite(pred_d) & (pred_d > 0)
+        if pred_c is not None:
+            valid = valid & (pred_c >= conf_thres)
         n_valid = int(valid.sum())
         covs.append(100.0 * n_valid / n_gt)
         if n_valid == 0:

@@ -441,10 +441,11 @@ class BaseWrapper:
             ff_entry = {
                 "image": img_t,
                 "depth": torch.from_numpy(entry["depth"]).float(),
-                "confidence": torch.from_numpy(entry["confidence"]).float(),
                 "pose": torch.from_numpy(entry["pose"]).float(),
                 "intrinsic": torch.from_numpy(entry["intrinsic"]).float(),
             }
+            if entry.get("confidence") is not None:
+                ff_entry["confidence"] = torch.from_numpy(entry["confidence"]).float()
             if "coords" in entry:
                 ff_entry["scale"] = entry["scale"]
                 ff_entry["coords"] = torch.from_numpy(entry["coords"])
@@ -801,15 +802,18 @@ class BaseWrapper:
         depths = {}
         for i, name in enumerate(base_image_paths):
             depth = torch.from_numpy(np.asarray(depth_map[i]).squeeze()).float()
-            conf = torch.from_numpy(np.asarray(depth_conf[i]).squeeze()).float()
             sy = depth.shape[-2] / canvas_hw[0]
             sx = depth.shape[-1] / canvas_hw[1]
             x1, y1, x2, y2 = (float(v) for v in coords[i, :4])
-            depths[Path(name).with_suffix("").as_posix()] = {
+            item = {
                 "depth": depth,
-                "confidence": conf,
                 "letterbox_box": (x1 * sx, y1 * sy, x2 * sx, y2 * sy),
             }
+            if depth_conf is not None:
+                item["confidence"] = torch.from_numpy(
+                    np.asarray(depth_conf[i]).squeeze()
+                ).float()
+            depths[Path(name).with_suffix("").as_posix()] = item
         return depths
 
     def _ff_entries_framed(
@@ -834,11 +838,7 @@ class BaseWrapper:
                     np.asarray(preds["depth_map"][i]).squeeze(), np.float32
                 )
             )[None, None]
-            conf = torch.from_numpy(
-                np.ascontiguousarray(
-                    np.asarray(preds["depth_conf"][i]).squeeze(), np.float32
-                )
-            )[None, None]
+            depth_conf = preds.get("depth_conf")
             my, mx = depth.shape[-2] / canvas_hw[0], depth.shape[-1] / canvas_hw[1]
             box = (x1 * mx, y1 * my, x2 * mx, y2 * my)
             intr = preds["intrinsic"][i].astype(np.float64).copy()
@@ -853,12 +853,18 @@ class BaseWrapper:
                 "resize_hw": (new_h, new_w),
                 "crop_box": None,
                 "depth": crop_letterbox_map(depth, box, (new_h, new_w))[0, 0].numpy(),
-                "confidence": crop_letterbox_map(conf, box, (new_h, new_w), fill=0.0)[
-                    0, 0
-                ].numpy(),
                 "pose": np.asarray(preds["extrinsic"][i])[:3, :4],
                 "intrinsic": intr,
             }
+            if depth_conf is not None:
+                conf = torch.from_numpy(
+                    np.ascontiguousarray(
+                        np.asarray(depth_conf[i]).squeeze(), np.float32
+                    )
+                )[None, None]
+                entry["confidence"] = crop_letterbox_map(
+                    conf, box, (new_h, new_w), fill=0.0
+                )[0, 0].numpy()
             if abs(sx - sy) <= 1e-9 * max(sx, sy):
                 entry["scale"] = float(sx)
                 entry["coords"] = np.array([0, 0, w * sx, h * sy, w, h])
@@ -959,6 +965,7 @@ class BaseWrapper:
         from epo.helpers.load import crop_letterbox_map, letterbox_content_box
 
         entries = []
+        depth_conf = preds.get("depth_conf")
 
         for i, key in enumerate(base_image_paths):
             width, height = preds["original_coords"][i, -2:]
@@ -966,7 +973,7 @@ class BaseWrapper:
             new_h, new_w = self._letterbox_resize_hw(width, height, res)
 
             depth = np.asarray(preds["depth_map"][i]).squeeze()
-            conf = np.asarray(preds["depth_conf"][i]).squeeze()
+            conf = None if depth_conf is None else np.asarray(depth_conf[i]).squeeze()
             if exact_crop:
                 box = letterbox_content_box(
                     int(round(float(width))), int(round(float(height))), res
@@ -974,39 +981,48 @@ class BaseWrapper:
                 depth_t = torch.from_numpy(
                     np.ascontiguousarray(depth, dtype=np.float32)
                 )[None, None]
-                conf_t = torch.from_numpy(np.ascontiguousarray(conf, dtype=np.float32))[
-                    None, None
-                ]
                 depth_out = crop_letterbox_map(depth_t, box, (new_h, new_w))[
                     0, 0
                 ].numpy()
-                conf_out = crop_letterbox_map(conf_t, box, (new_h, new_w))[0, 0].numpy()
+                if conf is not None:
+                    conf_t = torch.from_numpy(
+                        np.ascontiguousarray(conf, dtype=np.float32)
+                    )[None, None]
+                    conf_out = crop_letterbox_map(conf_t, box, (new_h, new_w))[
+                        0, 0
+                    ].numpy()
+                else:
+                    conf_out = None
             else:
                 top = max((res - new_h) // 2, 0)
                 left = max((res - new_w) // 2, 0)
                 depth_out = depth[top : top + new_h, left : left + new_w]
-                conf_out = conf[top : top + new_h, left : left + new_w]
+                conf_out = (
+                    None
+                    if conf is None
+                    else conf[top : top + new_h, left : left + new_w]
+                )
 
             intr = preds["intrinsic"][i].copy()
             intr[0, 2] = width * scale / 2.0
             intr[1, 2] = height * scale / 2.0
 
-            entries.append(
-                {
-                    "key": key,
-                    "image_path": image_paths[i],
-                    "resize_hw": (new_h, new_w),
-                    "crop_box": None,
-                    "depth": depth_out,
-                    "confidence": conf_out,
-                    "pose": preds["extrinsic"][i][:3, :4],
-                    "intrinsic": intr,
-                    "scale": float(scale),
-                    "coords": np.array(
-                        [0, 0, width * scale, height * scale, width, height]
-                    ),
-                }
-            )
+            entry = {
+                "key": key,
+                "image_path": image_paths[i],
+                "resize_hw": (new_h, new_w),
+                "crop_box": None,
+                "depth": depth_out,
+                "pose": preds["extrinsic"][i][:3, :4],
+                "intrinsic": intr,
+                "scale": float(scale),
+                "coords": np.array(
+                    [0, 0, width * scale, height * scale, width, height]
+                ),
+            }
+            if conf_out is not None:
+                entry["confidence"] = conf_out
+            entries.append(entry)
 
         return entries
 
@@ -1169,6 +1185,9 @@ class BaseWrapper:
         Returns:
             (S, H, W) boolean mask.
         """
+        if preds.get("depth_conf") is None:
+            depth_map = preds["depth_map"]
+            return np.isfinite(depth_map) & (depth_map > 0)
         return preds["depth_conf"] >= conf_thres
 
     def _reconstruct(

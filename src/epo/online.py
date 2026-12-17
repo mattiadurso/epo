@@ -361,16 +361,20 @@ class VGGTOmegaChunker:
         """Build EPO ``ff_data`` with centered integer-slice letterbox cropping of the square predictions."""
         res = self.wrapper.vggt_fixed_resolution
         entries = []
+        depth_conf = preds.get("depth_conf")
         for i, key in enumerate(keys):
             width, height = original_coords[i, -2:]
             scale = res / max(width, height)
             new_h, new_w = int(height * scale), int(width * scale)
             depth = np.asarray(preds["depth_map"][i]).squeeze()
-            conf = np.asarray(preds["depth_conf"][i]).squeeze()
             top = max((res - new_h) // 2, 0)
             left = max((res - new_w) // 2, 0)
             depth_out = depth[top : top + new_h, left : left + new_w]
-            conf_out = conf[top : top + new_h, left : left + new_w]
+            if depth_conf is None:
+                conf_out = None
+            else:
+                conf = np.asarray(depth_conf[i]).squeeze()
+                conf_out = conf[top : top + new_h, left : left + new_w]
             intr = preds["intrinsic"][i].copy()
             intr[0, 2] = width * scale / 2.0
             intr[1, 2] = height * scale / 2.0
@@ -392,15 +396,17 @@ class VGGTOmegaChunker:
 
         def _one(entry):
             key, path, hw, depth_out, conf_out, pose, intr, scale, coords = entry
-            return key, {
+            item = {
                 "image": load_img(path, hw, None),
                 "depth": torch.from_numpy(depth_out).float(),
-                "confidence": torch.from_numpy(conf_out).float(),
                 "pose": torch.from_numpy(pose).float(),
                 "intrinsic": torch.from_numpy(intr).float(),
                 "scale": scale,
                 "coords": torch.from_numpy(coords),
             }
+            if conf_out is not None:
+                item["confidence"] = torch.from_numpy(conf_out).float()
+            return key, item
 
         max_workers = min(8, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -452,7 +458,11 @@ def overlap_ratios(map_depths: dict, ff_data: dict, keys: list[str], q=0.5) -> d
     for k in keys:
         d_map, c_map = map_depths[k]
         d_new = ff_data[k]["depth"].numpy()
-        c_new = ff_data[k]["confidence"].numpy()
+        c_new = (
+            ff_data[k]["confidence"].numpy()
+            if "confidence" in ff_data[k]
+            else np.ones_like(d_new)
+        )
         valid = (d_map > 0) & (d_new > 0) & np.isfinite(d_map) & np.isfinite(d_new)
         valid &= (c_map >= np.quantile(c_map, q)) & (c_new >= np.quantile(c_new, q))
         ratios[k] = (
@@ -1029,10 +1039,13 @@ class EPOOnline:
         return s, overlap_rigid(self.poses, scaled, shared)
 
     def _depth_conf(self, key) -> tuple:
-        return (
-            self.entries[key]["depth"].numpy(),
-            self.entries[key]["confidence"].numpy(),
+        d = self.entries[key]["depth"].numpy()
+        c = (
+            self.entries[key]["confidence"].numpy()
+            if "confidence" in self.entries[key]
+            else np.ones_like(d)
         )
+        return d, c
 
     def _insert(self, ff, poses, keys, s, G_inv) -> list:
         """Add the window's new keyframes to the map; returns their keys."""
