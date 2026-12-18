@@ -48,23 +48,110 @@
 
 Mean pose AUC on scenes of up to 150 images and end-to-end runtime in seconds (one RTX 4090), per dataset group. *+feat* adds the optional featuremetric stage.
 
-| | ETH3D @1° | DTU @1° | s | TerraSky3D @3° | ScanNet++ @3° | Mip-NeRF 360 @3° | T&T @3° | 7-Scenes @3° | s |
-|---|---|---|---|---|---|---|---|---|---|
-| COLMAP + LoMa | 84.7 | 83.8 | 48 | 89.9 | **87.0** | 95.0 | 88.7 | 62.6 | 332 |
-| VGGT-Omega | 23.1 | 21.2 | 2 | 55.5 | 57.6 | 74.7 | 70.8 | 43.3 | 7 |
-| + EPO | 47.5 | 49.1 | 4 | 78.3 | 78.9 | 90.3 | 82.2 | 62.7 | 10 |
-| + EPO-LM | 86.4 | 84.1 | 5 | 91.2 | **87.0** | 95.3 | **92.6** | 65.6 | 20 |
-| + EPO-LM +feat | **87.4** | **85.0** | 8 | **91.3** | 86.9 | **95.5** | 92.3 | **66.7** | 32 |
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" valign="bottom" align="left">Method</th>
+      <th colspan="2" align="center">AUC@1°</th>
+      <th rowspan="2" valign="bottom" align="right">s</th>
+      <th colspan="5" align="center">AUC@3°</th>
+      <th rowspan="2" valign="bottom" align="right">s</th>
+    </tr>
+    <tr>
+      <th align="center">ETH3D</th>
+      <th align="center">DTU</th>
+      <th align="center">TerraSky3D</th>
+      <th align="center">ScanNet++</th>
+      <th align="center">Mip-NeRF 360</th>
+      <th align="center">T&amp;T</th>
+      <th align="center">7-Scenes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>COLMAP + LoMa</td>
+      <td align="center">84.7</td>
+      <td align="center">83.8</td>
+      <td align="right">48</td>
+      <td align="center">89.9</td>
+      <td align="center"><b>87.0</b></td>
+      <td align="center">95.0</td>
+      <td align="center">88.7</td>
+      <td align="center">62.6</td>
+      <td align="right">332</td>
+    </tr>
+    <tr>
+      <td>VGGT-Omega</td>
+      <td align="center">23.1</td>
+      <td align="center">21.2</td>
+      <td align="right">2</td>
+      <td align="center">55.5</td>
+      <td align="center">57.6</td>
+      <td align="center">74.7</td>
+      <td align="center">70.8</td>
+      <td align="center">43.3</td>
+      <td align="right">7</td>
+    </tr>
+    <tr>
+      <td>+ LoMa + BA</td>
+      <td align="center">32.0</td>
+      <td align="center">45.7</td>
+      <td align="right">41</td>
+      <td align="center">61.9</td>
+      <td align="center">64.9</td>
+      <td align="center">81.7</td>
+      <td align="center">77.5</td>
+      <td align="center">51.7</td>
+      <td align="right">265</td>
+    </tr>
+    <tr>
+      <td>+ EPO</td>
+      <td align="center">47.5</td>
+      <td align="center">49.1</td>
+      <td align="right">4</td>
+      <td align="center">78.3</td>
+      <td align="center">78.9</td>
+      <td align="center">90.3</td>
+      <td align="center">82.2</td>
+      <td align="center">62.7</td>
+      <td align="right">10</td>
+    </tr>
+    <tr>
+      <td>+ EPO Revisited</td>
+      <td align="center">86.4</td>
+      <td align="center">84.1</td>
+      <td align="right">5</td>
+      <td align="center">91.2</td>
+      <td align="center"><b>87.0</b></td>
+      <td align="center">95.3</td>
+      <td align="center"><b>92.6</b></td>
+      <td align="center">65.6</td>
+      <td align="right">20</td>
+    </tr>
+    <tr>
+      <td>+ EPO Revisited +feat</td>
+      <td align="center"><b>87.4</b></td>
+      <td align="center"><b>85.0</b></td>
+      <td align="right">8</td>
+      <td align="center"><b>91.3</b></td>
+      <td align="center">86.9</td>
+      <td align="center"><b>95.5</b></td>
+      <td align="center">92.3</td>
+      <td align="center"><b>66.7</b></td>
+      <td align="right">32</td>
+    </tr>
+  </tbody>
+</table>
 
-Applied unchanged to six 3DFMs (VGGT-Omega, Pi3X, DA3-Giant, Déjà View, Solv3R, LoopMap), EPO-LM brings all of them above 80 AUC@1° averaged over ETH3D and DTU. Online, it has the lowest trajectory error on six of eight datasets.
+Full paper results across all baselines, six 3DFMs, dense depth, novel view synthesis, sparse views, online SLAM, visual relocalization, ablations, and large-scale scenes are in [RESULTS.md](RESULTS.md).
 
 ## Installation
 
 Linux with an NVIDIA GPU (driver ≥ 580 for the default CUDA 13 torch) and Python ≥ 3.10:
 
 ```bash
-git clone https://github.com/mattiadurso/EPO.git
-cd EPO
+git clone https://github.com/mattiadurso/epo.git
+cd epo
 conda create -n epo python=3.10 -y && conda activate epo
 pip install -e .
 ```
@@ -78,7 +165,7 @@ Everything else is fetched on first use by [src/epo/wrapper/deps.py](src/epo/wra
 
 ### 3D Foundation Models
 
-Each model is a thin driver in [src/epo/wrapper/](src/epo/wrapper) over a pristine submodule in [third_party/](third_party), loaded by name with `load_wrapper_class(name)`. The scripts use `vggt_omega_416`. Feed-forward models run their network once; looped models (`dvlt`, Déjà View, and `loopmap`, LoopMap) run the same weights over several passes. EPO-LM refines both kinds unchanged.
+Each model is a thin driver in [src/epo/wrapper/](src/epo/wrapper) over a pristine submodule in [third_party/](third_party), loaded by name with `load_wrapper_class(name)`. The scripts use `vggt_omega_416`. Feed-forward models run their network once; looped models (`dvlt`, Déjà View, and `loopmap`, LoopMap) run the same weights over several passes. EPO Revisited refines both kinds unchanged.
 
 | name | type | submodule | wrapper |
 |---|---|---|---|
@@ -102,9 +189,9 @@ python epo_offline.py --images_path bicycle/images --output_path out/bicycle \
     [--model_output <dir>] [--max_images N] [--3dgsfy]
 ```
 
-Runs a 3DFM on the images (`--model`, any name of the table above, default `vggt_omega_416`), then refines its output: `--version 2` (default) runs EPO-LM, `--version 1` the ECCV 2026 EPO. Writes `sparse_<model>` and `sparse_epo` (COLMAP) under `--output_path`. `sparse_epo/depths.pth` holds per image the dense depth (`"depth"`, the 3DFM's depth refit onto the refined edges), a boolean mask of the edge pixels (`"edges"`) and the 3DFM's depth confidence (`"confidence"`). `sparse_epo/pairs.json` lists the image pairs the optimization used, by name (`[[name_a, name_b], ...]`). Images may be grouped in one folder per camera (`images/1/`, `images/2/`, ...); all must have one size, with an aspect ratio between 1:2 and 2:1.
+Runs a 3DFM on the images (`--model`, any name of the table above, default `vggt_omega_416`), then refines its output: `--version 2` (default) runs EPO Revisited, `--version 1` the ECCV 2026 EPO. Writes `sparse_<model>` and `sparse_epo` (COLMAP) under `--output_path`. `sparse_epo/depths.pth` holds per image the dense depth (`"depth"`, the 3DFM's depth refit onto the refined edges), a boolean mask of the edge pixels (`"edges"`) and the 3DFM's depth confidence (`"confidence"`). `sparse_epo/pairs.json` lists the image pairs the optimization used, by name (`[[name_a, name_b], ...]`). Images may be grouped in one folder per camera (`images/1/`, `images/2/`, ...); all must have one size, with an aspect ratio between 1:2 and 2:1.
 
-A scene with more images than one VGGT-Omega pass fits in 95 % of the GPU's memory (about 380 on a 24 GB card) switches to the large-scene pipeline: chunks of similar images, each run through VGGT-Omega and EPO-LM, merged by motion averaging, then a window of EPO-LM rolled over the merged map. With `--version 1` or another model, a random subset of that many images is taken instead.
+A scene with more images than one VGGT-Omega pass fits in 95 % of the GPU's memory (about 380 on a 24 GB card) switches to the large-scene pipeline: chunks of similar images, each run through VGGT-Omega and EPO Revisited, merged by motion averaging, then a window of EPO Revisited rolled over the merged map. With `--version 1` or another model, a random subset of that many images is taken instead.
 
 - `--gt_path` prints the pose AUC (needs `pip install -e ".[benchmark]"`).
 - `--model_output` reuses a previous run's 3DFM output.
@@ -132,7 +219,7 @@ The map is a posed COLMAP model; `--query_path` gives the queries' cameras. [ben
 
 ### Refining your own 3DFM output
 
-EPO-LM refines any reconstruction laid out as `scene/images/` plus `scene/sparse/` (a COLMAP model and `depths.pth`, a `torch.save`d dict `{image_stem: {"depth": (H, W), "confidence": (H, W), optional}}`):
+EPO Revisited (`EPOLM`) refines any reconstruction laid out as `scene/images/` plus `scene/sparse/` (a COLMAP model and `depths.pth`, a `torch.save`d dict `{image_stem: {"depth": (H, W), "confidence": (H, W), optional}}`):
 
 ```python
 from epo import EPOLM
@@ -153,7 +240,7 @@ epo.to_colmap("out/sparse_epo", save_points=True)
 | [third_party](third_party) | the models, as git submodules fetched on first use |
 | [benchmark](benchmark) | pose metric and evaluation scripts, see its [README](benchmark/README.md) |
 | [tests](tests) | `python -m pytest tests/` |
-| [docs](docs) | how an EPO-LM run goes |
+| [docs](docs) | how an EPO Revisited run goes |
 
 ## Citation
 
