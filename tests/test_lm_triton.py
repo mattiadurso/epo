@@ -580,3 +580,70 @@ def test_the_edge_that_showed_it_leaves_a_finite_block():
     )  # fmt: skip
     assert not H.any() and not g.any()
     assert not any(land[key].any() for key in ("h", "g", "V"))
+
+
+@pytest.mark.parametrize("ext", [False, True])
+def test_base_layout_radial_fold_lane_stays_finite(ext):
+    """An invalid edge hitting ``1 + k1 * r_d^2 == 0`` (e.g. ``x_d=2, k1=-0.25``)
+    produces non-finite intermediate terms; ``0 * NaN`` must not poison the
+    normal equations in either the base or extended layout.
+    """
+    from epo.lm_helpers import build_rows
+
+    dev = "cuda"
+    params = {
+        "q": torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 2, device=dev),
+        "t": torch.zeros(2, 3, device=dev),
+        "a": torch.zeros(2, 2, device=dev),
+        "alpha": torch.zeros(2, device=dev),
+        "k1": torch.tensor([-0.25, 0.0], device=dev),
+    }
+    geo = {
+        "k_params": torch.tensor([[2.0, 1.0, 1.0]] * 2, device=dev),
+        "edges": torch.tensor([[[5.0, 1.0], [1.5, 1.0]]] * 2, device=dev),
+        "depth": torch.ones(2, 2, device=dev),
+        "pad": torch.ones(2, 2, dtype=torch.bool, device=dev),
+        "hw": torch.tensor([[8, 8]] * 2, dtype=torch.int32, device=dev),
+        "dt_fields": torch.arange(8.0, device=dev).expand(2, 1, 8, 8).contiguous(),
+    }
+    rows = build_rows(torch.tensor([[0, 1, 0, 1]], device=dev), 2, 2, dev, ext=ext)
+    c_ref, H_ref, g_ref, l_ref = lm_system(params, geo, rows, 22, 1, backend="torch")
+    c_tri, H_tri, g_tri, l_tri = lm_system(params, geo, rows, 22, 1, backend="triton")
+    assert torch.isfinite(c_tri) and torch.allclose(c_tri, c_ref, atol=1e-5)
+    assert torch.isfinite(H_tri).all() and torch.isfinite(g_tri).all()
+    assert torch.isfinite(l_tri["h"]).all() and torch.isfinite(l_tri["g"]).all()
+    assert torch.allclose(H_tri, H_ref, atol=1e-4)
+    assert torch.allclose(g_tri, g_ref, atol=1e-4)
+
+
+def test_simple_pinhole_omits_k1_from_lm_params():
+    """``SIMPLE_PINHOLE`` omits ``k1`` so ``HAS_K1=False`` in the Triton kernel."""
+    from types import SimpleNamespace
+
+    from epo.epolm import EPOLM, _camera_model_specs
+
+    lm = object.__new__(EPOLM)
+    lm._n_cam = 1
+    lm.intr_optim = {}
+    lm.grad_k = True
+    lm.intrinsics = SimpleNamespace(
+        k_params=torch.tensor([[64.0, 31.5, 31.5]]),
+        params=torch.zeros(1, 1),
+        image_to_tensor_idx={},
+        update_all_matrices=lambda: None,
+    )
+    lm._camera_geometry = lambda: (
+        torch.ones(1),
+        torch.ones(1),
+        torch.tensor([64.0]),
+        torch.tensor([64.0]),
+    )
+    lm._camera_crop_geometry = lambda: None
+    lm.lm_params = {"alpha": torch.zeros(1)}
+    specs = {"f": None, "cx": None, "cy": None, "k1": None, "k2": None}
+
+    lm._set_intrinsics(_camera_model_specs("SIMPLE_PINHOLE", specs))
+    assert "k1" not in lm.lm_params and "k2" not in lm.lm_params
+
+    lm._set_intrinsics(_camera_model_specs("SIMPLE_RADIAL", specs))
+    assert "k1" in lm.lm_params and "k2" not in lm.lm_params
