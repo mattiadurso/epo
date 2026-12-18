@@ -39,7 +39,10 @@ def test_aggregator_states_observable(in_place):
             module.bias_mask.zero_()
     states = _observe(model.aggregator)
     _use_fused_blocks(
-        model, sage=True, layers_pkg="loopmap.models.layers", in_place_register_blocks=in_place
+        model,
+        sage=True,
+        layers_pkg="loopmap.models.layers",
+        in_place_register_blocks=in_place,
     )
     images = torch.rand(1, 3, 3, 208, 304, device="cuda")
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):

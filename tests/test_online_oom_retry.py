@@ -52,7 +52,9 @@ def test_the_whole_map_retry_starts_after_the_failed_solve_is_freed(online):
     assert seen == [False], msg
 
 
-def test_the_loop_solve_retry_starts_after_the_failed_solve_is_freed(online, monkeypatch):
+def test_the_loop_solve_retry_starts_after_the_failed_solve_is_freed(
+    online, monkeypatch
+):
     s, seen = online
     keys = list(s.poses)
     s.detector = SimpleNamespace(order=keys, index={k: i for i, k in enumerate(keys)})
