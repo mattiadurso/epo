@@ -33,6 +33,7 @@ from vggt.utils.pose_enc import pose_encoding_to_extri_intri  # noqa: E402
 
 from epo.helpers.load import load_frames  # noqa: E402
 from epo.wrapper.base_wrapper import BaseWrapper  # noqa: E402
+from epo.wrapper.sparse_attention import setup_sparse  # noqa: E402
 from epo.wrapper.to_colmap import build_with_tracks  # noqa: E402
 
 # NOTE: `predict_tracks` (the only user of lightglue, via vggt.dependency.
@@ -60,6 +61,8 @@ class VGGTWrapper(BaseWrapper):
         seed: int = 42,
         oom_safe: bool = False,
         framing: str = "auto",
+        inference: str = "triton",
+        sparse=None,
     ):
         """Initialize the VGGT wrapper.
 
@@ -72,6 +75,14 @@ class VGGTWrapper(BaseWrapper):
             framing: The input: ``"square"``, ``"aspect"`` or ``"auto"`` (by
                 the scene's aspect ratios, ``FRAMING``); the BA path is
                 always square.
+            inference: ``"triton_fast"``: the global layers above
+                ``sparse.min_tokens`` tokens attend sparsely (each query
+                reads a selection of the keys, approximate;
+                :mod:`wrapper.sparse_attention`). ``"triton"`` / ``"torch"``:
+                the model's own attention everywhere (this wrapper has no
+                exact kernels of its own).
+            sparse: :class:`wrapper.sparse_attention.SparseAttention`
+                settings of ``"triton_fast"``; its defaults when ``None``.
         """
         self._set_framing(framing)
         self.model_path = model_path
@@ -101,6 +112,11 @@ class VGGTWrapper(BaseWrapper):
 
         # Load model
         self.model = self._load_model(self.model_path)
+        agg = self.model.aggregator
+        self.sparse = setup_sparse(
+            inference, sparse, [blk.attn for blk in agg.global_blocks],
+            agg.patch_start_idx,
+        )  # fmt: skip
 
         # Fixed resolutions
         self.vggt_fixed_resolution = 518
@@ -382,10 +398,15 @@ class VGGTWrapper(BaseWrapper):
 
         print("Running VGGT model...")
         t_start = time.time()
+        from epo.wrapper.sparse_attention import frames
+
         res = self.vggt_fixed_resolution
-        preds = self._run_model(
-            F.interpolate(images, size=(res, res), mode="bilinear", align_corners=False)
-        )
+        with frames(len(images)):
+            preds = self._run_model(
+                F.interpolate(
+                    images, size=(res, res), mode="bilinear", align_corners=False
+                )
+            )
         extrinsic, intrinsic = preds["extrinsic"], preds["intrinsic"]
         depth_map, depth_conf = preds["depth_map"][..., None], preds["depth_conf"]
         points_3d = unproject_depth_map_to_point_map(depth_map, extrinsic, intrinsic)

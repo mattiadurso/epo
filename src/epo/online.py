@@ -254,19 +254,15 @@ class VGGTOmegaChunker:
         resolution: int = VGGT_OMEGA_RESOLUTION,
         image_cache: int = 0,
     ):
-        # The global-attention kernel is chosen explicitly (VGGT_ATTENTION, default "flash") and recorded per row: the
-        # wrapper's own default is "sage" with a silent fallback to flash when sageattention is missing.
-        self.attention = os.environ.get("VGGT_ATTENTION", "flash")
-        if self.attention == "sage":
-            import sageattention  # noqa: F401  (fail loudly instead of falling back to flash)
-        elif self.attention != "flash":
+        if "VGGT_ATTENTION" in os.environ:
             raise ValueError(
-                f"VGGT_ATTENTION must be 'flash' or 'sage', got {self.attention!r}"
+                "VGGT_ATTENTION was replaced by VGGT_INFERENCE (torch, triton or triton_fast)"
             )
+        self.inference = os.environ.get("VGGT_INFERENCE", "triton_fast")
         self.wrapper = VGGTOmegaWrapper(
             model_path or VGGT_OMEGA_WEIGHTS,
             cuda_id=cuda_id,
-            global_attention=self.attention,
+            inference=self.inference,
         )
         self.wrapper.vggt_fixed_resolution = resolution
         self.load_resolution = VGGT_OMEGA_LOAD_RESOLUTION
@@ -435,7 +431,10 @@ class VGGTOmegaChunker:
         bench = torch.backends.cudnn.benchmark
         torch.backends.cudnn.benchmark = False
         try:
-            preds = w._run_model(images_resized)
+            from epo.wrapper.sparse_attention import frames
+
+            with frames(len(images_resized)):
+                preds = w._run_model(images_resized)
         finally:
             torch.backends.cudnn.benchmark = bench
             del images_resized

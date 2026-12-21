@@ -609,8 +609,11 @@ class BaseWrapper:
             ff_prefetch = self._prefetch_ff_images(pool, image_paths, geometry)
             pool.shutdown(wait=False)
 
+        from epo.wrapper.sparse_attention import frames
+
         t0 = time.time()
-        preds = self._run_model(images)
+        with frames(len(images)):
+            preds = self._run_model(images)
         timings["run_model"] = time.time() - t0
         preds["coords"], preds["canvas_hw"] = coords, tuple(canvas)
 

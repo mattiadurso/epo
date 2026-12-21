@@ -135,12 +135,13 @@ def block_norm(x, norm, y=None, gamma=None):
         if y is not None
         else no
     )
-    _block_norm_kernel[(rows,)](
-        x, y if y is not None else x, gamma if gamma is not None else norm.weight,
-        norm.weight, norm.bias, xo, no, norm.eps,
-        HAS_Y=y is not None, HAS_G=gamma is not None,
-        enable_fp_fusion=False, num_warps=4,
-    )  # fmt: skip
+    with torch.cuda.device(x.device):
+        _block_norm_kernel[(rows,)](
+            x, y if y is not None else x, gamma if gamma is not None else norm.weight,
+            norm.weight, norm.bias, xo, no, norm.eps,
+            HAS_Y=y is not None, HAS_G=gamma is not None,
+            enable_fp_fusion=False, num_warps=4,
+        )  # fmt: skip
     return (xo if y is not None else None), no
 
 
@@ -149,10 +150,11 @@ def residual(x, y, gamma=None):
     out = torch.empty(x.shape, device=x.device, dtype=torch.float32)
     n = x.numel()
     BLOCK = 4096
-    _residual_kernel[(triton.cdiv(n, BLOCK),)](
-        x, y, gamma if gamma is not None else x, out, n,
-        HAS_G=gamma is not None, BLOCK=BLOCK, enable_fp_fusion=False, num_warps=8,
-    )  # fmt: skip
+    with torch.cuda.device(x.device):
+        _residual_kernel[(triton.cdiv(n, BLOCK),)](
+            x, y, gamma if gamma is not None else x, out, n,
+            HAS_G=gamma is not None, BLOCK=BLOCK, enable_fp_fusion=False, num_warps=8,
+        )  # fmt: skip
     return out
 
 
@@ -244,11 +246,12 @@ def qk_norm_rope(qkv, which, norm, H, rope=None, tok_per_prog=4, nhd=False):
     else:
         sin = cos = norm.weight
         prefix = 0
-    _qk_kernel[(triton.cdiv(n_tok, tok_per_prog),)](
-        qkv, norm.weight, norm.bias, sin, cos, out, n_tok, N, prefix, which, norm.eps,
-        H=H, TOK=tok_per_prog, HAS_ROPE=rope is not None, NHD=nhd,
-        enable_fp_fusion=False, num_warps=4,
-    )  # fmt: skip
+    with torch.cuda.device(qkv.device):
+        _qk_kernel[(triton.cdiv(n_tok, tok_per_prog),)](
+            qkv, norm.weight, norm.bias, sin, cos, out, n_tok, N, prefix, which, norm.eps,
+            H=H, TOK=tok_per_prog, HAS_ROPE=rope is not None, NHD=nhd,
+            enable_fp_fusion=False, num_warps=4,
+        )  # fmt: skip
     return out.transpose(1, 2) if nhd else out
 
 
@@ -331,15 +334,16 @@ def head_ew(c, b=None, r=None, o=None, ob=None, p=None, y=True, z=False):
     yo = torch.empty_like(c) if y else None
     zo = torch.empty_like(c) if z else None
     BLOCK = 4096
-    _head_ew_kernel[(triton.cdiv(n, BLOCK),)](
-        c, b if b is not None else c, r if r is not None else c,
-        o if o is not None else c, ob if ob is not None else c,
-        p if p is not None else c, yo if y else c, zo if z else c,
-        n, C, H * W, C * H * W, CL=lay == "cl",
-        HAS_B=b is not None, HAS_R=r is not None, HAS_O=o is not None,
-        HAS_OB=ob is not None, HAS_P=p is not None, STORE_Y=y, STORE_Z=z,
-        BLOCK=BLOCK, enable_fp_fusion=False, num_warps=8,
-    )  # fmt: skip
+    with torch.cuda.device(c.device):
+        _head_ew_kernel[(triton.cdiv(n, BLOCK),)](
+            c, b if b is not None else c, r if r is not None else c,
+            o if o is not None else c, ob if ob is not None else c,
+            p if p is not None else c, yo if y else c, zo if z else c,
+            n, C, H * W, C * H * W, CL=lay == "cl",
+            HAS_B=b is not None, HAS_R=r is not None, HAS_O=o is not None,
+            HAS_OB=ob is not None, HAS_P=p is not None, STORE_Y=y, STORE_Z=z,
+            BLOCK=BLOCK, enable_fp_fusion=False, num_warps=8,
+        )  # fmt: skip
     return yo, zo
 
 
@@ -378,7 +382,8 @@ def head_tail(c, b, out, R, plus_one):
     n = N * h * R * w * R
     assert out.is_contiguous() and out.numel() == n
     BLOCK = 4096
-    _head_tail_kernel[(triton.cdiv(n, BLOCK),)](
-        c, b, out, n, h, w, *c.stride(), R=R, PLUS_ONE=plus_one, BLOCK=BLOCK,
-        enable_fp_fusion=False, num_warps=8,
-    )  # fmt: skip
+    with torch.cuda.device(c.device):
+        _head_tail_kernel[(triton.cdiv(n, BLOCK),)](
+            c, b, out, n, h, w, *c.stride(), R=R, PLUS_ONE=plus_one, BLOCK=BLOCK,
+            enable_fp_fusion=False, num_warps=8,
+        )  # fmt: skip

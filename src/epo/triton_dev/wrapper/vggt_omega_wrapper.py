@@ -55,9 +55,10 @@ def rope_bf16_triton(x: torch.Tensor, sin: torch.Tensor, cos: torch.Tensor):
     sin, cos = sin.contiguous(), cos.contiguous()
     out = torch.empty(B, H, N, D, device=x.device, dtype=torch.bfloat16)
     n_rows = B * H * N
-    _rope_kernel[(triton.cdiv(n_rows, _ROWS),)](
-        x, sin, cos, out, n_rows, H, N, N - sin.shape[0],
-        x.stride(0), x.stride(1), x.stride(2), D=D, ROWS=_ROWS,
-        enable_fp_fusion=False,
-    )  # fmt: skip
+    with torch.cuda.device(x.device):
+        _rope_kernel[(triton.cdiv(n_rows, _ROWS),)](
+            x, sin, cos, out, n_rows, H, N, N - sin.shape[0],
+            x.stride(0), x.stride(1), x.stride(2), D=D, ROWS=_ROWS,
+            enable_fp_fusion=False,
+        )  # fmt: skip
     return out

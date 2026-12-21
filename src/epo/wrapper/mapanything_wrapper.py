@@ -56,6 +56,7 @@ import torch  # noqa: E402
 from mapanything.models import MapAnything  # noqa: E402
 
 from epo.wrapper.base_wrapper import BaseWrapper  # noqa: E402
+from epo.wrapper.sparse_attention import setup_sparse  # noqa: E402
 
 
 class MapAnythingWrapper(BaseWrapper):
@@ -84,6 +85,8 @@ class MapAnythingWrapper(BaseWrapper):
         seed: int = 42,
         oom_safe: bool = False,
         framing: str = "auto",
+        inference: str = "triton",
+        sparse=None,
     ):
         """Initialize the MapAnything wrapper.
 
@@ -96,6 +99,14 @@ class MapAnythingWrapper(BaseWrapper):
             framing: The input: ``"aspect"``, ``"square"`` or ``"auto"``
                 (by the scene's aspect ratios, ``FRAMING``); see
                 :meth:`BaseWrapper._load_inputs`.
+            inference: ``"triton_fast"``: the global layers above
+                ``sparse.min_tokens`` tokens attend sparsely (each query
+                reads a selection of the keys, approximate;
+                :mod:`wrapper.sparse_attention`). ``"triton"`` / ``"torch"``:
+                the model's own attention everywhere (this wrapper has no
+                exact kernels of its own).
+            sparse: :class:`wrapper.sparse_attention.SparseAttention`
+                settings of ``"triton_fast"``; its defaults when ``None``.
         """
         import mapanything
 
@@ -110,11 +121,50 @@ class MapAnythingWrapper(BaseWrapper):
         )
 
         self.model = self._load_model(self.model_path)
+        self.sparse = self._sparse_attention(inference, sparse)
 
         print(
             f"MapAnythingWrapper initialized on {self.device} "
             f"(mapanything from {os.path.dirname(mapanything.__file__)})"
         )
+
+    def _sparse_attention(self, inference, sparse):
+        """:func:`wrapper.sparse_attention.setup_sparse` for MapAnything.
+
+        Its information-sharing transformer takes every view's patches
+        followed by the view's encoder registers, then the scale token(s)
+        after all views; it alternates global (even) and frame (odd) blocks.
+        The registers and scale tokens are the special tokens; their counts
+        are read from the transformer's input at every forward.
+        """
+        info = self.model.info_sharing
+        counts = {}
+
+        def note(module, args):
+            inp = args[0]
+            per_view = inp.additional_input_tokens_per_view
+            extra = inp.additional_input_tokens
+            counts["view"] = 0 if per_view is None else per_view[0].shape[2]
+            counts["extra"] = 0 if extra is None else extra.shape[2]
+
+        def layout(n, frames, device):
+            if "view" not in counts or frames is None:
+                raise LookupError("the token layout is unknown")
+            t, e = counts["view"], counts["extra"]
+            if (n - e) % frames:
+                raise LookupError("the token layout is unknown")
+            per = (n - e) // frames
+            start = torch.arange(frames, device=device)[:, None] * per + per - t
+            regs = (start + torch.arange(t, device=device)).flatten()
+            return torch.cat((regs, torch.arange(n - e, n, device=device)))
+
+        blocks = info.self_attention_blocks
+        alternating = "Alternating" in type(info).__name__
+        modules = [
+            b.attn for i, b in enumerate(blocks) if not alternating or i % 2 == 0
+        ]
+        info.register_forward_pre_hook(note)
+        return setup_sparse(inference, sparse, modules, layout)
 
     def _load_model(self, model_path: str) -> MapAnything:
         """Load MapAnything from a Hugging Face repo id."""

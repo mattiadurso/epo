@@ -37,6 +37,7 @@ from dvlt.common.constants import DataField, PredictionField  # noqa: E402
 from dvlt.model.dvlt.model import DVLT  # noqa: E402
 
 from epo.wrapper.base_wrapper import BaseWrapper  # noqa: E402
+from epo.wrapper.sparse_attention import setup_sparse  # noqa: E402
 
 # In-plane camera rotation of a 90 degree counter-clockwise image rotation:
 # pixel (x, y) of a W-wide image goes to (y, W - x), so the virtual camera's
@@ -66,6 +67,8 @@ class DVLTWrapper(BaseWrapper):
         seed: int = 42,
         oom_safe: bool = False,
         framing: str = "auto",
+        inference: str = "triton",
+        sparse=None,
     ):
         """Initialize the DVLT wrapper.
 
@@ -79,6 +82,14 @@ class DVLTWrapper(BaseWrapper):
             framing: The input: ``"aspect"``, ``"square"`` or ``"auto"``
                 (by the scene's aspect ratios, ``FRAMING``); see
                 :meth:`BaseWrapper._load_inputs`.
+            inference: ``"triton_fast"``: the global layers above
+                ``sparse.min_tokens`` tokens attend sparsely (each query
+                reads a selection of the keys, approximate;
+                :mod:`wrapper.sparse_attention`). ``"triton"`` / ``"torch"``:
+                the model's own attention everywhere (this wrapper has no
+                exact kernels of its own).
+            sparse: :class:`wrapper.sparse_attention.SparseAttention`
+                settings of ``"triton_fast"``; its defaults when ``None``.
         """
         self._set_framing(framing)
         self.model_path = model_path
@@ -107,6 +118,12 @@ class DVLTWrapper(BaseWrapper):
         PartialState()
 
         self.model = self._load_model(self.model_path)
+        net = self.model.model  # the network inside DVLT's pipeline object
+        self.sparse = setup_sparse(
+            inference, sparse,
+            [blk.global_attn.attn for blk in net.recurrent_blocks],
+            net.patch_start_idx,
+        )  # fmt: skip
         print(f"DVLTWrapper initialized on {self.device} with dtype {self.dtype}")
 
     def _load_model(self, model_path: str) -> DVLT:

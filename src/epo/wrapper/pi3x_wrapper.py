@@ -56,6 +56,7 @@ from pi3.utils.geometry import (  # noqa: E402
 )
 
 from epo.wrapper.base_wrapper import BaseWrapper  # noqa: E402
+from epo.wrapper.sparse_attention import setup_sparse  # noqa: E402
 
 
 class Pi3XWrapper(BaseWrapper):
@@ -85,6 +86,8 @@ class Pi3XWrapper(BaseWrapper):
         seed: int = 42,
         oom_safe: bool = False,
         framing: str = "auto",
+        inference: str = "triton",
+        sparse=None,
     ):
         """Initialize the Pi3X wrapper.
 
@@ -97,6 +100,14 @@ class Pi3XWrapper(BaseWrapper):
             framing: The input: ``"aspect"``, ``"square"`` or ``"auto"``
                 (by the scene's aspect ratios, ``FRAMING``); see
                 :meth:`BaseWrapper._load_inputs`.
+            inference: ``"triton_fast"``: the global layers above
+                ``sparse.min_tokens`` tokens attend sparsely (each query
+                reads a selection of the keys, approximate;
+                :mod:`wrapper.sparse_attention`). ``"triton"`` / ``"torch"``:
+                the model's own attention everywhere (this wrapper has no
+                exact kernels of its own).
+            sparse: :class:`wrapper.sparse_attention.SparseAttention`
+                settings of ``"triton_fast"``; its defaults when ``None``.
         """
         self._set_framing(framing)
         self.model_path = model_path
@@ -109,6 +120,12 @@ class Pi3XWrapper(BaseWrapper):
         )
 
         self.model = self._load_model(self.model_path)
+        # Pi3X's decoder alternates frame (even) and global (odd) blocks.
+        self.sparse = setup_sparse(
+            inference, sparse,
+            [blk.attn for i, blk in enumerate(self.model.decoder) if i % 2 == 1],
+            self.model.patch_start_idx,
+        )  # fmt: skip
 
         print(f"Pi3XWrapper initialized on {self.device}")
 

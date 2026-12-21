@@ -101,6 +101,47 @@ def _use_sage_attention(aggregator, min_tokens: int = 8192) -> None:
         wrap(blk.attn)
 
 
+def _sage_dense(min_tokens: int = 8192):
+    """The dense attention of the global calls that stay dense under
+    ``inference="triton_fast"``: SageAttention above ``min_tokens`` tokens
+    (``None`` below: the module's own SDPA), for
+    :func:`wrapper.sparse_attention.install`. ``None`` without SageAttention.
+    """
+    try:
+        from sageattention import sageattn
+    except ImportError:
+        return None
+
+    def dense(q, k, v):
+        if q.shape[2] <= min_tokens or q.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        x = sageattn(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+            tensor_layout="NHD", is_causal=False,
+        )  # fmt: skip
+        return x.transpose(1, 2)
+
+    return dense
+
+
+def _install_sparse(model, sparse):
+    """The sparse attention on a VGGT-Omega-type aggregator (VGGT-Omega,
+    LoopMap): its global inter-frame blocks, the camera and register tokens
+    special, SageAttention for the calls that stay dense.
+    """
+    from epo.wrapper.sparse_attention import install
+
+    agg = model.aggregator
+    blocks = [
+        blk.attn
+        for blk, kind in zip(
+            agg.inter_frame_blocks, agg.inter_frame_attention_types, strict=True
+        )
+        if kind == "global"
+    ]
+    return install(blocks, agg.patch_token_start, sparse, _sage_dense())
+
+
 def _use_fused_rope(model) -> None:
     """Apply the rotary position embedding of every attention that has one
     (the DINOv3 patch embedder's 24 blocks and the aggregator's 24 frame
@@ -163,18 +204,15 @@ def _import_loader_modules() -> None:
         pass
 
 
-# Rows per in-place GELU call (_lean_mlp).
-GELU_ROWS = 32768
-
-
 def _lean_mlp(mlp, x):
-    """``mlp(x)`` with its GELU applied in place, ``GELU_ROWS`` tokens at a time.
+    """``mlp(x)`` with its GELU applied in place.
 
     A block's MLP held fc1's 4x-wide output and GELU's at once, for every
     token of every frame: 4.4 GB at 400 images, the network's peak. GELU
-    acts on each value alone, so writing it back into fc1's output is
-    bit-exact; fc1 and fc2 stay single calls (splitting them by rows lets
-    cuBLAS pick other kernels, which round differently).
+    acts on each value alone, so the in-place kernel writing it back into
+    fc1's output is bit-exact, with no temporary and no copy back; fc1 and
+    fc2 stay single calls (splitting them by rows lets cuBLAS pick other
+    kernels, which round differently).
     """
     if not (
         type(mlp.act) is torch.nn.GELU
@@ -183,10 +221,40 @@ def _lean_mlp(mlp, x):
     ):
         return mlp(x)
     h = mlp.fc1(x)
-    flat = h.view(-1, h.shape[-1])
-    for lo in range(0, flat.shape[0], GELU_ROWS):
-        flat[lo : lo + GELU_ROWS] = mlp.act(flat[lo : lo + GELU_ROWS])
+    torch.ops.aten.gelu_(h, approximate=mlp.act.approximate)
     return mlp.fc2(h)
+
+
+# Tokens per chunk of _chunked_mlp: fc1's 4x-wide output exists for one chunk.
+MLP_ROWS = 65536
+
+
+def _chunked_mlp(mlp, x):
+    """``mlp(x)`` on bfloat16 weights in ``MLP_ROWS`` row chunks with in-place
+    exact GELU (``mlp.act.approximate``), freeing each chunk's 4x hidden buffer
+    immediately. Row chunking can choose different cuBLAS GEMM kernels than an
+    unchunked call (approximate to ~1 ULP).
+    """
+    fc1, fc2 = mlp.fc1, mlp.fc2
+    if (
+        type(mlp.act) is not torch.nn.GELU
+        or not isinstance(mlp.drop, torch.nn.Dropout)
+        or mlp.training
+        or fc1.bias is None
+        or fc2.bias is None
+        or fc1.weight.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+    ):
+        return _lean_mlp(mlp, x)
+    flat = x.reshape(-1, x.shape[-1])
+    out = torch.empty(flat.shape[0], fc2.out_features, device=x.device, dtype=x.dtype)
+    with torch.autocast("cuda", enabled=False):
+        for lo in range(0, flat.shape[0], MLP_ROWS):
+            h = torch.addmm(fc1.bias, flat[lo : lo + MLP_ROWS], fc1.weight.t())
+            torch.ops.aten.gelu_(h, approximate=mlp.act.approximate)
+            torch.addmm(fc2.bias, h, fc2.weight.t(), out=out[lo : lo + MLP_ROWS])
+            del h
+    return out.view(*x.shape[:-1], fc2.out_features)
 
 
 def _use_fused_blocks(
@@ -195,6 +263,7 @@ def _use_fused_blocks(
     min_tokens: int = 8192,
     layers_pkg: str = "vggt_omega.models.layers",
     in_place_register_blocks: bool = True,
+    fast: bool = False,
 ) -> None:
     """Run the transformer blocks' non-matrix work in fused Triton passes,
     bit-identical to PyTorch's (:mod:`triton_dev.wrapper.vggt_omega_fused`).
@@ -219,6 +288,9 @@ def _use_fused_blocks(
     or kept references to a frame block's output): that path skips wrappers
     installed before it on register blocks and overwrites the frame block's
     output in place.
+
+    ``fast`` (approximate): the blocks' linear layers keep bfloat16 weights
+    (half weight memory) and the MLPs run :func:`_chunked_mlp`.
     """
     import importlib
 
@@ -262,7 +334,9 @@ def _use_fused_blocks(
     def gamma(ls):
         return ls.gamma if isinstance(ls, LayerScale) else None
 
-    def wrap_block(blk):
+    mlp_fn = _chunked_mlp if fast else _lean_mlp
+
+    def wrap_block(blk, cast_bf16=False):
         orig = blk._forward_list
 
         def _forward_list(x_list, rope_list=None):
@@ -278,6 +352,9 @@ def _use_fused_blocks(
                     for x in x_list
                 )
             ):
+                if cast_bf16 and not bf16_autocast() and x_list and x_list[0].is_cuda:
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        return orig(x_list, rope_list=rope_list)
                 return orig(x_list, rope_list=rope_list)
             out = []
             for x, rope in zip(x_list, rope_list, strict=True):
@@ -288,7 +365,7 @@ def _use_fused_blocks(
                     out.append(xa + blk.ls2(blk.mlp(blk.norm2(xa))))
                     continue
                 xa, n2 = block_norm(x, blk.norm2, a, gamma(blk.ls1))
-                m = _lean_mlp(blk.mlp, n2)
+                m = mlp_fn(blk.mlp, n2)
                 if m.dtype != torch.bfloat16 or not m.is_contiguous():
                     out.append(xa + blk.ls2(m))
                     continue
@@ -349,7 +426,17 @@ def _use_fused_blocks(
                 and ls_ok(blk.ls1)
                 and ls_ok(blk.ls2)
             ):
-                wrap_block(blk)
+                dev = blk.attn.qkv.weight.device
+                cast_bf16 = bool(
+                    fast
+                    and dev.type == "cuda"
+                    and torch.cuda.get_device_capability(dev)[0] >= 8
+                )
+                wrap_block(blk, cast_bf16=cast_bf16)
+                if cast_bf16:
+                    for lin in (blk.attn.qkv, blk.attn.proj, blk.mlp.fc1, blk.mlp.fc2):
+                        if type(lin) is torch.nn.Linear:
+                            lin.to(torch.bfloat16)
             a = blk.attn
             if (
                 isinstance(a, SelfAttention)
@@ -409,159 +496,10 @@ def _use_in_place_register_blocks(agg) -> None:
 
 
 def _use_fused_dense_head(model, frames_chunk_size: int = 8) -> bool:
-    """Run the dense (depth) head's elementwise chains in fused Triton passes,
-    bit-identical to the module (:mod:`triton_dev.wrapper.vggt_omega_fused`).
+    """Install the bit-exact fused + eager FP32 dense head adapter."""
+    from epo.wrapper.omega import install_eager_head
 
-    Every cuDNN convolution keeps its shapes, layout and dtype and only drops
-    its bias, which PyTorch adds in a separate pass anyway; the bias, the
-    positional embedding, the fusion blocks' residual sums and the ReLUs that
-    follow are one pass each, the positional embedding is computed once per
-    size instead of once per call, the depth / confidence tail (bias, pixel
-    shuffle, ``exp``, ``1 +``) writes straight into the outputs, so the
-    8-frame chunks are not concatenated, and the image chunk is not copied
-    (only its shape is read). The tap LayerNorms stay PyTorch's. Installed
-    only after a random self-check matches the module bit for bit; anything
-    outside the contract (batch > 1, other layers) calls the module.
-
-    Returns:
-        Whether the fused head was installed.
-    """
-    import types
-
-    from vggt_omega.models.heads.dense_head import custom_interpolate
-    from vggt_omega.models.heads.utils import create_uv_grid, position_grid_to_embed
-
-    from epo.triton_dev.wrapper.vggt_omega_fused import head_ew, head_tail
-
-    head = getattr(model, "dense_head", None)
-    if head is None:
-        return False
-    s = head.scratch
-    blocks = [s.refinenet1, s.refinenet2, s.refinenet3, s.refinenet4]
-    units = [b.resConfUnit2 for b in blocks] + [b.resConfUnit1 for b in blocks[:3]]
-    ok = (
-        all(isinstance(u.activation, torch.nn.ReLU) for u in units)
-        and all(u.conv1.bias is not None and u.conv2.bias is not None for u in units)
-        and all(isinstance(p, torch.nn.Conv2d) and p.bias is not None for p in head.projects)
-        and head.proj.bias is not None and head.proj_conf.bias is not None
-        and head.proj.out_channels == head.final_shuffle_factor**2
-    )  # fmt: skip
-    if not ok:
-        return False
-    original = head.forward
-    R = head.final_shuffle_factor
-    pos_cache = {}
-
-    def conv(m, x):
-        return F.conv2d(x, m.weight, None, m.stride, m.padding, m.dilation, m.groups)
-
-    def pos(x, width, height):
-        """``DenseHead._apply_pos_embed``'s embedding, as a (C, h, w) image."""
-        key = (tuple(x.shape[1:]), width, height, x.device)
-        if key not in pos_cache:
-            pe = create_uv_grid(
-                x.shape[-1], x.shape[-2], aspect_ratio=width / height,
-                dtype=x.dtype, device=x.device,
-            )  # fmt: skip
-            pe = position_grid_to_embed(pe, x.shape[1]) * 0.1
-            pos_cache[key] = pe.permute(2, 0, 1).contiguous()
-        return pos_cache[key]
-
-    def unit(u, relu_x, x, o=None, ob=None, want_relu=False):
-        """``ResidualConvUnit`` from ``relu(x)``: ``(c2 + b2) + x`` (with
-        ``o (+ ob)`` added first-operand, as ``FeatureFusionBlock`` sums).
-        """
-        _, h = head_ew(conv(u.conv1, relu_x), b=u.conv1.bias, y=False, z=True)
-        return head_ew(
-            conv(u.conv2, h), b=u.conv2.bias, r=x, o=o, ob=ob, y=True, z=want_relu
-        )
-
-    def fusion(blk, x, xb, residual, size):
-        """``FeatureFusionBlock`` with ``x`` = the previous block's out_conv
-        output minus its bias ``xb``; returns this block's the same way.
-        """
-        if blk.has_residual:
-            output, relu_out = unit(
-                blk.resConfUnit1, torch.relu(residual), residual, o=x, ob=xb,
-                want_relu=True,
-            )  # fmt: skip
-        else:
-            output, relu_out = x, torch.relu(x)
-        output, _ = unit(blk.resConfUnit2, relu_out, output)
-        output = custom_interpolate(
-            output, size=size, mode="bilinear", align_corners=True
-        )
-        return conv(blk.out_conv, output), blk.out_conv.bias
-
-    def chunk(tokens_list, num_frames, height, width, pts, f0, f1, depth, conf):
-        patch_h, patch_w = height // head.patch_size, width // head.patch_size
-        feats = []
-        for i, layer_idx in enumerate(head.intermediate_layer_idx):
-            x = tokens_list[layer_idx][:, :, pts:][:, f0:f1]
-            if x.dtype != torch.float32:
-                x = x.float()
-            x = x.reshape(f1 - f0, -1, x.shape[-1])
-            x = head.norm(x)
-            x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
-            c = conv(head.projects[i], x)
-            x, _ = head_ew(c, b=head.projects[i].bias, p=pos(c, width, height))
-            feats.append(head.resize_layers[i](x))
-        l1, l2, l3, l4 = (getattr(s, f"layer{k}_rn")(f) for k, f in enumerate(feats, 1))
-        out, ob = fusion(s.refinenet4, l4, None, None, l3.shape[2:])
-        out, ob = fusion(s.refinenet3, out, ob, l3, l2.shape[2:])
-        out, ob = fusion(s.refinenet2, out, ob, l2, l1.shape[2:])
-        out, ob = fusion(s.refinenet1, out, ob, l1, l1.shape[2:])
-        fused, _ = head_ew(out, b=ob, p=pos(out, width, height))
-        head_tail(conv(head.proj, fused), head.proj.bias, depth[0, f0:f1], R, False)
-        head_tail(
-            conv(head.proj_conf, fused), head.proj_conf.bias, conf[0, f0:f1], R, True
-        )
-
-    def forward(
-        aggregated_tokens_list,
-        images,
-        patch_token_start,
-        frames_chunk_size=frames_chunk_size,
-    ):
-        B, S, _, height, width = images.shape
-        if (
-            B != 1 or patch_token_start is None or torch.is_grad_enabled()
-            or any(aggregated_tokens_list[i] is None for i in head.intermediate_layer_idx)
-        ):  # fmt: skip
-            return original(
-                aggregated_tokens_list, images, patch_token_start, frames_chunk_size
-            )
-        depth = torch.empty(B, S, height, width, 1, device=images.device)
-        conf = torch.empty(B, S, height, width, device=images.device)
-        step = (
-            S
-            if frames_chunk_size is None or frames_chunk_size >= S
-            else frames_chunk_size
-        )
-        for f0 in range(0, S, step):
-            chunk(aggregated_tokens_list, S, height, width, patch_token_start,
-                  f0, min(f0 + step, S), depth, conf)  # fmt: skip
-        return depth, conf
-
-    # self-check on random tokens (two frames, 64 x 96, chunks of one and
-    # two frames): installed only if both outputs match the module bit for bit
-    gen = torch.Generator(device=head.norm.weight.device).manual_seed(0)
-    dev = head.norm.weight.device
-    toks = [None] * (max(head.intermediate_layer_idx) + 1)
-    for i in head.intermediate_layer_idx:
-        toks[i] = torch.randn(
-            1, 2, 17 + 24, head.norm.normalized_shape[0], device=dev, generator=gen
-        )
-    imgs = torch.zeros(1, 2, 3, 64, 96, device=dev)
-    with torch.no_grad(), torch.autocast("cuda", enabled=False):
-        for fc in (1, 8):
-            ref = original(toks, imgs, 17, fc)
-            new = forward(toks, imgs, 17, fc)
-            if not all(torch.equal(a, b) for a, b in zip(ref, new, strict=False)):
-                print("fused dense head differs from the module: not installed")
-                return False
-    head.forward = types.MethodType(lambda self, *a, **k: forward(*a, **k), head)
-    return True
+    return install_eager_head(model, frames_chunk_size=frames_chunk_size)
 
 
 class VGGTOmegaWrapper(BaseWrapper):
@@ -583,7 +521,8 @@ class VGGTOmegaWrapper(BaseWrapper):
         cuda_id: int = 0,
         seed: int = 42,
         oom_safe: bool = False,
-        global_attention: str = "sage",
+        inference: str = "triton_fast",
+        sparse=None,
         framing: str = "auto",
         resolution: int = 512,
         fused_blocks: bool = True,
@@ -600,14 +539,15 @@ class VGGTOmegaWrapper(BaseWrapper):
             seed: Random seed for reproducibility.
             oom_safe: Part of the shared wrapper interface (``run_for_dataset.py``
                 passes it); inert here — the model is held for the whole run.
-            global_attention: Kernel of the aggregator's global (all-frames)
-                attention, 19 of its 48 blocks and ~70 % of the network's
-                time. ``"flash"`` is PyTorch's SDPA (FlashAttention-2, bf16;
-                at the 4090's bf16 peak). ``"sage"`` is SageAttention
-                (INT8 Q/K, Zhang et al., ICLR 2025, the
-                ``third_party/SageAttention`` submodule): 1.9x on those blocks, ~35 % of the network
-                wall, at a quantisation error well above bf16's — accepted
-                only if the six-dataset gate holds.
+            inference: ``"triton_fast"``: EPO's exact Triton kernels plus
+                calibrated sparse global attention above ``sparse.min_tokens``
+                (SageAttention below) and bfloat16 chunked MLPs
+                (:func:`_chunked_mlp`). ``"triton"``: only bit-exact kernels
+                (``fused_blocks``, ``fused_rope``, eager FP32 dense head) and
+                PyTorch flash attention (paper-replication reference).
+                ``"torch"``: the stock model.
+            sparse: :class:`wrapper.sparse_attention.SparseAttention`
+                settings of ``"triton_fast"``; its defaults when ``None``.
             framing: The input: ``"aspect"``, ``"square"`` or ``"auto"``
                 (by the scene's aspect ratios, ``FRAMING``); see
                 :meth:`BaseWrapper._load_inputs`.
@@ -621,9 +561,7 @@ class VGGTOmegaWrapper(BaseWrapper):
                 PyTorch chain; ``False`` keeps PyTorch's kernels.
             fused_rope: Run the RoPE of the attentions that ``fused_blocks``
                 leaves to the module (all of them when it is off) in one
-                bit-identical Triton pass (:func:`_use_fused_rope`); ``False``
-                with ``fused_blocks=False`` and ``global_attention="flash"``
-                is the stock model.
+                bit-identical Triton pass (:func:`_use_fused_rope`).
             weights_require_grad: Keep ``requires_grad`` on the weights.
                 Off by default: inference never needs it, and with it
                 bfloat16 autocast caches a cast copy of every weight it
@@ -671,28 +609,26 @@ class VGGTOmegaWrapper(BaseWrapper):
         # One decision for every kernel below (SageAttention's are Triton
         # too): where they cannot run the model stays PyTorch's own, with
         # flash attention.
-        kernels = on_triton(torch.empty(0, device=self.device))
-        sage = False
-        if global_attention == "sage" and kernels:
-            try:
-                _use_sage_attention(self.model.aggregator)
-                sage = True
-            except ImportError:
-                print(
-                    "third_party/SageAttention missing: global attention stays on flash"
-                )
-        elif global_attention not in ("flash", "sage"):
-            raise ValueError(
-                f"global_attention must be 'flash' or 'sage', got {global_attention!r}"
-            )
+        from epo.wrapper.sparse_attention import SparseAttention, check_inference
+
+        check_inference(inference)
+        kernels = inference != "torch" and on_triton(torch.empty(0, device=self.device))
+        fast = kernels and inference == "triton_fast"
+        if fast and sparse is None:
+            # Global layer 10 (block 13, right before the midpoint register-only
+            # block 14) consolidates cross-frame geometry; keeping layer 10
+            # dense (SageAttention / FlashAttention, O(N) memory) with a 5%
+            # sparse block budget on the remaining 18 global layers matches
+            # dense accuracy on wide-baseline scenes (e.g. eth3d/bridge,
+            # terrasky/munich, scannetpp/bde1e479ad) at 2.2x-4.0x speedup.
+            sparse = SparseAttention(select=0.05, dense_layers=(10,))
+        self.sparse = _install_sparse(self.model, sparse) if fast else None
         if kernels:
             if fused_rope:
                 _use_fused_rope(self.model)
             if fused_blocks:
-                _use_fused_blocks(self.model, sage)
-        # the fused dense head is checked and installed by the warm-up thread
-        # (its self-check pays the first cuDNN calls there, not in __init__)
-        self._fuse_head = fused_blocks and kernels
+                _use_fused_blocks(self.model, sage=False, fast=fast)
+                _use_fused_dense_head(self.model)
 
         # The checkpoint's training resolution (patch 16).
         self.vggt_fixed_resolution = resolution
@@ -775,7 +711,9 @@ class VGGTOmegaWrapper(BaseWrapper):
         frame; mixed precision is the model's own.
         """
         self._join_warm_up()
-        with torch.no_grad():
+        from epo.wrapper.sparse_attention import frames
+
+        with torch.no_grad(), frames(len(images)):
             predictions = self.model(images)
         extrinsic, intrinsic = encoding_to_camera(
             predictions["pose_enc"], images.shape[-2:]
@@ -806,8 +744,6 @@ class VGGTOmegaWrapper(BaseWrapper):
 
         def run():
             try:
-                if getattr(self, "_fuse_head", False):
-                    _use_fused_dense_head(self.model)
                 with torch.no_grad():
                     self.model(torch.zeros(2, 3, *hw, device=self.device))
             except Exception as err:  # noqa: BLE001 - the warm-up is optional
@@ -819,9 +755,10 @@ class VGGTOmegaWrapper(BaseWrapper):
 
     def _join_warm_up(self) -> None:
         """Wait for the warm-up forward, if one is running."""
-        thread, self._warm_thread = getattr(self, "_warm_thread", None), None
+        thread = getattr(self, "_warm_thread", None)
         if thread is not None:
             thread.join()
+            self._warm_thread = None
 
     @staticmethod
     def _unproject_masked(

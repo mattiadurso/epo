@@ -49,6 +49,7 @@ import torch  # noqa: E402
 from depth_anything_3.api import DepthAnything3  # noqa: E402
 
 from epo.wrapper.base_wrapper import BaseWrapper  # noqa: E402
+from epo.wrapper.sparse_attention import setup_sparse  # noqa: E402
 
 # DA3's input normalisation (``InputProcessor.NORMALIZE``, ImageNet statistics).
 _MEAN = (0.485, 0.456, 0.406)
@@ -82,6 +83,8 @@ class DA3Wrapper(BaseWrapper):
         seed: int = 42,
         oom_safe: bool = False,
         framing: str = "auto",
+        inference: str = "triton",
+        sparse=None,
     ):
         """Initialize the DA3 wrapper.
 
@@ -95,6 +98,14 @@ class DA3Wrapper(BaseWrapper):
             framing: The input: ``"aspect"``, ``"square"`` or ``"auto"``
                 (by the scene's aspect ratios, ``FRAMING``); see
                 :meth:`BaseWrapper._load_inputs`.
+            inference: ``"triton_fast"``: the global layers above
+                ``sparse.min_tokens`` tokens attend sparsely (each query
+                reads a selection of the keys, approximate;
+                :mod:`wrapper.sparse_attention`). ``"triton"`` / ``"torch"``:
+                the model's own attention everywhere (this wrapper has no
+                exact kernels of its own).
+            sparse: :class:`wrapper.sparse_attention.SparseAttention`
+                settings of ``"triton_fast"``; its defaults when ``None``.
         """
         self.model_path = model_path
         self.seed = seed
@@ -107,6 +118,19 @@ class DA3Wrapper(BaseWrapper):
         )
 
         self.model = self._load_model(self.model_path)
+        # DA3's backbone attends over all views in its odd blocks from
+        # alt_start on; every view starts with its camera (cls) token and
+        # registers.
+        vit = self.model.model.backbone.pretrained
+        self.sparse = setup_sparse(
+            inference, sparse,
+            [
+                blk.attn
+                for i, blk in enumerate(vit.blocks)
+                if vit.alt_start != -1 and i >= vit.alt_start and i % 2 == 1
+            ],
+            1 + vit.num_register_tokens,
+        )  # fmt: skip
 
         print(f"DA3Wrapper initialized on {self.device}")
 

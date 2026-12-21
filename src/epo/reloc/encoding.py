@@ -95,6 +95,7 @@ def forward(network, tokens, images):
         confidence ``(S, H, W)`` (on the device); the first frame holds the
         gauge.
     """
+    from epo.wrapper.sparse_attention import frames
     from epo.wrapper.vggt_omega_wrapper import encoding_to_camera
 
     aggregator = network.model.aggregator
@@ -103,7 +104,8 @@ def forward(network, tokens, images):
     network._join_warm_up()
     encoder, aggregator.patch_embed = aggregator.patch_embed, stored
     try:
-        out = network.model(images)
+        with frames(len(images)):
+            out = network.model(images)
     finally:
         aggregator.patch_embed = encoder
     pose, _ = encoding_to_camera(out["pose_enc"], images.shape[-2:])
