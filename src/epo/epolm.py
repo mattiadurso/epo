@@ -72,6 +72,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Mapping
 from functools import wraps
 from types import MappingProxyType
 
@@ -91,7 +92,10 @@ from epo.helpers.reprojection import (
 )
 from epo.lm_helpers.dense_features import (
     dense_feature_maps,
+    downsample_feature_maps,
+    fit_feature_projection,
     normalized,
+    project_feature_images,
     sample_bicubic,
 )
 from epo.lm_helpers.depth import make_depth_module
@@ -100,6 +104,12 @@ from epo.lm_helpers.edges import (
     make_fine_grey,
     reextract_edges,
     reload_inputs,
+)
+from epo.lm_helpers.feature_corners import (
+    FEATURE_CORNERS_DEFAULTS,
+    parse_feature_corners,
+    restore_feature_corners,
+    swap_feature_corners,
 )
 from epo.lm_helpers.graph import ReplayGraph, address_key
 from epo.lm_helpers.layout import N_INTR
@@ -135,7 +145,13 @@ from epo.lm_helpers.solve import (
     solve_schur,
     solve_schur_try,
 )
-from epo.lm_helpers.system import edge_lists, lm_system
+from epo.lm_helpers.system import (
+    dt_tgt_eligible,
+    edge_lists,
+    lm_feat_norms,
+    lm_system,
+    precompute_source_rays,
+)
 from epo.lm_helpers.tangent import (
     edge_normals,
     read_front_end_image,
@@ -258,15 +274,24 @@ TANGENT = MappingProxyType({"stages": "anneal", "source": True})
 # on 8 directions (lm_helpers.dense_features), Tukey biweight, pose + depth
 # together with the calibration held, line search up to 4x the Gauss-Newton
 # step. The robust cut shrinks over three passes, each at a quantile of its
-# own start's residuals (75 %, 50 %, 25 %; graduated non-convexity: Blake &
-# Zisserman, Visual Reconstruction, 1987; Yang et al., RA-L 2020): AUC@1/3/5
-# ETH3D 83.69/93.22/95.61 -> 85.33/93.81/95.97, DTU-C 83.29/94.41/96.65 ->
-# 84.77/94.91/96.94, EPO time +14 % / +37 %.
+# own start's residuals (75 %, 50 %, 50 %; graduated non-convexity: Blake &
+# Zisserman, Visual Reconstruction, 1987; Yang et al., RA-L 2020), swapping the
+# weakest rank-1 Canny edges for spatially balanced 2D feature-structure-tensor
+# corners (lm_helpers.feature_corners) during the stage.
+_PAIR_CUTOFF_DEFAULTS = MappingProxyType(
+    {
+        "alpha": 0.8,
+        "gmin": 0.5,
+        "gmax": 1.5,
+        "n0": 200.0,
+        "final_global": True,
+    }
+)
 FEATURE_STAGE = MappingProxyType(
     {
         "max_edge": 3200,
         "channels": 8,
-        "scale_q": (0.75, 0.5, 0.25),
+        "scale_q": (0.75, 0.5, 0.5),
         "chunk_rows": 32,
         "map_gb": 6,
         "s_max": 4.0,
@@ -274,6 +299,13 @@ FEATURE_STAGE = MappingProxyType(
         "keep": None,
         "intrinsics": False,
         "limit": None,
+        "handoff": "fp16",
+        "compact_gamma": 1.25,
+        "pca_center": False,
+        "pca_whiten": 0.0,
+        "coarse_pass0": None,
+        "pair_cutoff": None,
+        "corners": FEATURE_CORNERS_DEFAULTS,
     }  # fmt: skip
 )
 # viewgraph_top_up default (helpers.reprojection.top_up_low_degree): images
@@ -299,8 +331,269 @@ TOP_UP_AT = ("warm", "last")
 BLOCK_BOOST = {"block": True}
 
 
+# Process-wide Triton specialization warm-up caches: Triton compiles once per
+# (device, constexpr flag tuple) in a process, not per EPOLM instance.
+_TRITON_PRIMED: set = set()
+_TANGENT_NORMALS_PRIMED: set = set()
+
+
+def _exact_quantile(x, qs, bins=4096):
+    """Exact deterministic linear-interpolated quantiles of 1-D tensor ``x``.
+
+    Avoids ``torch.quantile``'s 2^24-element limit and ``torch.sort``'s large
+    int64 index buffer by using a 2-pass exact int64 ``bincount`` histogram
+    followed by exact per-bin selection (with recursive zoom if a bin still
+    exceeds 2^20 elements). Computes the exact order statistics at the two
+    surrounding ranks and linearly interpolates in float64, matching
+    ``torch.quantile(..., interpolation="linear")`` to floating-point precision
+    without RNG subsampling.
+    """
+    scalar = isinstance(qs, int | float)
+    qs_list = [float(qs)] if scalar else [float(q) for q in qs]
+    for q in qs_list:
+        if not (0.0 <= q <= 1.0):
+            raise ValueError(f"quantile must be in [0, 1], got {q}")
+    x = x.reshape(-1)
+    if x.dtype in (torch.float16, torch.bfloat16):
+        x = x.float()
+    n = x.numel()
+    if n == 0:
+        return float("nan") if scalar else [float("nan") for _ in qs_list]
+    if n <= (1 << 20):
+        qt = torch.tensor(qs_list, device=x.device, dtype=x.dtype)
+        vals = torch.quantile(x, qt).tolist()
+        return vals[0] if scalar else vals
+
+    def _lerp(v0, v1, frac):
+        if frac == 0.0 or v0 == v1:
+            return v0
+        if math.isinf(v0) and math.isinf(v1):
+            return float("nan")
+        if math.isinf(v0):
+            return v0
+        if math.isinf(v1):
+            return v1
+        return v0 + frac * (v1 - v0)
+
+    def _select_rank(arr, k, depth=0):
+        m = arr.numel()
+        if m <= 65536:
+            return float(torch.sort(arr).values[k].item())
+        if m <= (1 << 20) or depth >= 4:
+            if m <= (1 << 24):
+                return float(torch.kthvalue(arr, k + 1).values.item())
+            return float(torch.sort(arr).values[k].item())
+        lo_t, hi_t = arr.aminmax()
+        lo, hi = float(lo_t.item()), float(hi_t.item())
+        span = hi - lo
+        if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(span)):
+            return float(torch.sort(arr).values[k].item())
+        if span <= 0.0:
+            return lo
+        scale = (bins - 1) / span
+        if not math.isfinite(scale) or scale <= 0.0 or scale > 1e30:
+            return float(torch.sort(arr).values[k].item())
+        b = ((arr - lo) * scale).clamp_(0.0, float(bins - 1)).to(torch.int32)
+        counts = torch.bincount(b, minlength=bins)
+        cdf = counts.cumsum(0).cpu()
+        bi = min(int(torch.searchsorted(cdf, k, right=True).item()), bins - 1)
+        prev = int(cdf[bi - 1].item()) if bi > 0 else 0
+        sub = arr[b == bi]
+        del b, counts
+        return _select_rank(sub, k - prev, depth + 1)
+
+    def _ranks_finite(arr, ranks):
+        """Return ``{rank: float_value}`` for exact ranks in finite ``arr``."""
+        m = arr.numel()
+        if m == 0:
+            return {}
+        if m <= (1 << 20):
+            xs = torch.sort(arr).values
+            return {k: float(xs[k].item()) for k in ranks}
+        lo_t, hi_t = arr.aminmax()
+        lo, hi = float(lo_t.item()), float(hi_t.item())
+        span = hi - lo
+        if span <= 0.0:
+            return dict.fromkeys(ranks, lo)
+        scale = (bins - 1) / span if math.isfinite(span) else float("inf")
+        if not math.isfinite(scale) or scale <= 0.0 or scale > 1e30:
+            xs = torch.sort(arr).values
+            return {k: float(xs[k].item()) for k in ranks}
+        b = ((arr - lo) * scale).clamp_(0.0, float(bins - 1)).to(torch.int32)
+        counts = torch.bincount(b, minlength=bins)
+        cdf = counts.cumsum(0).cpu()
+        by_bin = {}
+        for k in ranks:
+            bi = min(int(torch.searchsorted(cdf, k, right=True).item()), bins - 1)
+            by_bin.setdefault(bi, []).append(k)
+        res = {}
+        for bi, ks in by_bin.items():
+            prev = int(cdf[bi - 1].item()) if bi > 0 else 0
+            sub = arr[b == bi]
+            if sub.numel() <= 65536:
+                xs = torch.sort(sub).values
+                for k in ks:
+                    res[k] = float(xs[k - prev].item())
+                del xs
+            else:
+                for k in ks:
+                    res[k] = _select_rank(sub, k - prev, 1)
+            del sub
+        return res
+
+    lo_t, hi_t = x.aminmax()
+    lo, hi = float(lo_t.item()), float(hi_t.item())
+    if math.isnan(lo) or math.isnan(hi):
+        return float("nan") if scalar else [float("nan") for _ in qs_list]
+
+    needed = set()
+    specs = []
+    for q in qs_list:
+        pos = q * (n - 1)
+        k0 = int(pos)
+        k1 = min(k0 + 1, n - 1)
+        frac = pos - k0
+        specs.append((k0, k1, frac))
+        needed.add(k0)
+        if k1 != k0 and frac != 0.0:
+            needed.add(k1)
+
+    if math.isinf(lo) or math.isinf(hi):
+        n_neg = int((x == float("-inf")).sum().item()) if lo == float("-inf") else 0
+        n_pos = int((x == float("inf")).sum().item()) if hi == float("inf") else 0
+        fin_end = n - n_pos
+        cache = {}
+        fin_ranks = []
+        for k in needed:
+            if k < n_neg:
+                cache[k] = float("-inf")
+            elif k >= fin_end:
+                cache[k] = float("inf")
+            else:
+                fin_ranks.append(k - n_neg)
+        if fin_ranks:
+            x_fin = x[torch.isfinite(x)]
+            fin_vals = _ranks_finite(x_fin, fin_ranks)
+            del x_fin
+            for fk, fv in fin_vals.items():
+                cache[fk + n_neg] = fv
+    else:
+        cache = _ranks_finite(x, needed)
+
+    out = [
+        cache[k0] if (k1 == k0 or frac == 0.0) else _lerp(cache[k0], cache[k1], frac)
+        for k0, k1, frac in specs
+    ]
+    return out[0] if scalar else out
+
+
+def _normalize_scale_q(raw):
+    """Normalise ``feature_stage["scale_q"]`` to a non-empty list of quantiles
+    in ``[0, 1]`` (supports scalar floats/ints as well as sequences).
+    """
+    if isinstance(raw, bool):
+        raise ValueError(f"feature_stage['scale_q'] cannot be bool, got {raw!r}")
+    if isinstance(raw, int | float):
+        qs = [float(raw)]
+    else:
+        qs = [float(q) for q in raw]
+    if not qs:
+        raise ValueError("feature_stage['scale_q'] must be non-empty")
+    for q in qs:
+        if not (math.isfinite(q) and 0.0 <= q <= 1.0):
+            raise ValueError(
+                f"feature_stage['scale_q'] entries must be in [0, 1], got {q!r}"
+            )
+    return qs
+
+
+def _parse_pair_cutoff(raw):
+    """Validate and normalise ``feature_stage["pair_cutoff"]``."""
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        cfg = dict(_PAIR_CUTOFF_DEFAULTS)
+    elif isinstance(raw, Mapping):
+        unknown = set(raw) - set(_PAIR_CUTOFF_DEFAULTS)
+        if unknown:
+            raise ValueError(
+                f"unknown feature_stage['pair_cutoff'] keys: {sorted(unknown)}"
+            )
+        cfg = {**_PAIR_CUTOFF_DEFAULTS, **raw}
+    else:
+        raise ValueError(
+            f"feature_stage['pair_cutoff'] must be None, bool, or mapping, got {raw!r}"
+        )
+    alpha = float(cfg["alpha"])
+    gmin = float(cfg["gmin"])
+    gmax = float(cfg["gmax"])
+    n0 = float(cfg["n0"])
+    final_global = bool(cfg["final_global"])
+    if not (math.isfinite(alpha) and 0.0 <= alpha <= 1.0):
+        raise ValueError(f"pair_cutoff['alpha'] must be in [0, 1], got {alpha!r}")
+    if not (math.isfinite(gmin) and gmin > 0.0):
+        raise ValueError(f"pair_cutoff['gmin'] must be positive finite, got {gmin!r}")
+    if not (math.isfinite(gmax) and gmax >= gmin):
+        raise ValueError(
+            f"pair_cutoff['gmax'] must be finite and >= gmin ({gmin}), got {gmax!r}"
+        )
+    if not (math.isfinite(n0) and n0 >= 0.0):
+        raise ValueError(f"pair_cutoff['n0'] must be finite and >= 0, got {n0!r}")
+    if alpha == 0.0 or (gmin == 1.0 and gmax == 1.0):
+        return None
+    return {
+        "alpha": alpha,
+        "gmin": gmin,
+        "gmax": gmax,
+        "n0": n0,
+        "final_global": final_global,
+    }
+
+
+def _row_quantiles(full_chunks, q, sub_chunk=256):
+    """Exact per-row linear-interpolated ``q``-quantile and valid count across
+    chunked ``(norms, valid)`` pairs, processed in bounded sub-chunks.
+    """
+    qs, ns = [], []
+    qf = float(q)
+    for nf_c, vf_c in full_chunks:
+        M_c, P = nf_c.shape
+        if M_c == 0:
+            qs.append(torch.empty(0, device=nf_c.device, dtype=torch.float32))
+            ns.append(torch.empty(0, device=nf_c.device, dtype=torch.int64))
+            continue
+        if P == 0:
+            qs.append(
+                torch.full(
+                    (M_c,), float("nan"), device=nf_c.device, dtype=torch.float32
+                )
+            )
+            ns.append(torch.zeros(M_c, device=nf_c.device, dtype=torch.int64))
+            continue
+        for s in range(0, M_c, sub_chunk):
+            e = min(s + sub_chunk, M_c)
+            n_s = nf_c[s:e].float()
+            v_s = vf_c[s:e] & torch.isfinite(n_s)
+            m_s = e - s
+            cnt = v_s.sum(dim=1)
+            s_vals = torch.where(v_s, n_s, float("inf")).sort(dim=1).values
+            pos = (cnt.float() - 1.0).clamp(min=0.0) * qf
+            lo = pos.floor().long().clamp(max=P - 1)
+            hi = pos.ceil().long().clamp(max=P - 1)
+            frac = pos - lo.float()
+            ri = torch.arange(m_s, device=n_s.device)
+            v_lo = s_vals[ri, lo]
+            v_hi = s_vals[ri, hi]
+            q_s = torch.where(cnt > 0, v_lo + frac * (v_hi - v_lo), float("nan"))
+            qs.append(q_s)
+            ns.append(cnt)
+    if not qs:
+        return torch.empty(0, dtype=torch.float32), torch.empty(0, dtype=torch.int64)
+    return torch.cat(qs, dim=0), torch.cat(ns, dim=0)
+
+
 def _feature_images(epo, size):
-    """The feature stage's images (``(3, H, W)`` float32, CPU, in image
+    """The feature stage's images (``(3, H, W)`` uint8, CPU, in image
     order) with longest side ``size`` (:meth:`EPOLM._feature_max_edge`,
     computed by the caller: this runs on the prefetch thread, which must not
     touch CUDA). A CPU loader.
@@ -311,7 +604,7 @@ def _feature_images(epo, size):
         # at most one decoder per two logical CPUs, as the fine prefetch
         # (lm_helpers.edges): the optimisation's dispatch thread runs meanwhile
         max_workers=max(1, min(epo.max_workers, (os.cpu_count() or 2) // 2)),
-        load_with_pad=epo.load_with_pad, dtype=torch.float32, device="cpu",
+        load_with_pad=epo.load_with_pad, dtype=torch.uint8, device="cpu",
     )  # fmt: skip
     return [loaded[n]["image"] for n in names]
 
@@ -593,15 +886,16 @@ class EPOLM(EPO):
     instance to optimize, then use the inherited ``to_colmap`` /
     ``compute_auc`` as usual.
 
-    ``magnified_attach="rows"`` (default; ``None`` disables it): when the
-    cross-camera magnification limit cuts a lens off (more than half of its
-    cross pairs dropped with it as the magnified view; GT-free, fires on
-    TerraSky3D's two tele lenses only), the dropped pairs come back from the
-    last stage on as one-way rows from the wide image to the magnified
-    image's pyramid level closest to their resolution ratio
-    (:meth:`_build_level_dts`). Why: those pairs tie the tele lens to the
-    rest; matched in scale they correspond again: munich_marienplatz +2.7,
-    graz_university +2.5 AUC@5 (VGGT-Omega), every other scene unchanged.
+    ``magnified_attach="rows"`` (default; ``None`` disables it): when
+    verified cross-camera pairs exceed ``viewgraph_max_magnification``
+    (up to 32x, in ``>= 3``-image connected components), they are kept from
+    the coarse stage on as bidirectional scale-matched rows — coarse to
+    pooled magnified target at a resolution-safe pyramid level ``k``
+    (:meth:`_build_level_dts`, with exact ``2^-k`` target principal-point
+    Jacobians) and magnified to coarse target at level ``0`` — plus
+    matched-scale feature maps in :meth:`_feature_stage` and a
+    basin-preserving coarse start. Single-camera and scale-compatible scenes
+    (no pairs exceeding the limit) run unchanged.
 
     ``edge_gate`` (default :data:`EDGE_GATE`; ``None`` disables it): the
     scene-level edge-starvation gate of :meth:`EPO._apply_edge_gate`, Canny
@@ -650,8 +944,10 @@ class EPOLM(EPO):
             viewgraph_top_up=viewgraph_top_up, canonical_frame=canonical_frame,
             edge_boost=edge_boost,
         )  # fmt: skip
-        # Read by EPO._extract_edges during EPO.__init__ (no nn.Module state yet).
+        # Read by EPO._extract_edges / _compute_viewgraph during EPO.__init__
+        # (no nn.Module state yet).
         object.__setattr__(self, "edge_boost", dict(edge_boost) if edge_boost else None)
+        object.__setattr__(self, "_magnified_attach", magnified_attach)
         for key in ("reconstruction_path", "images_path", "depths_path", "_ff_data"):
             ctor.pop(key, None)
         warm = warm_start_steps > 0
@@ -745,7 +1041,7 @@ class EPOLM(EPO):
         self.lm_backend = "triton"
         self._lm_warm = False
         self._on_primed = False  # _oriented_setup's kernel warm-up ran
-        self._jac_graphs, self._solve_graph = {}, None  # _jacobian, _solve
+        self._jac_graphs, self._solve_graph = {}, {}  # _jacobian, _solve
         self.set_fixed_images(None)
         self.set_depth_mode("pixel")  # forward()'s default
         self.set_pairs(None)
@@ -1257,10 +1553,14 @@ class EPOLM(EPO):
         counts = getattr(self, "valid_points_per_pair", None) or {}
         counts = {p: c for p, c in counts.items() if lo <= c < hi}
         if counts and self.viewgraph_max_magnification:
-            ok = limit_cross_camera_magnification(
-                list(counts), self.images, self.intrinsics, self.poses,
-                self.viewgraph_max_magnification, device=self.device,
-            )  # fmt: skip
+            if getattr(self, "_magnified_attach", None):
+                eligible, mag_info, _ = self._eligible_mag_pairs(list(counts))
+                ok = [p for p in eligible if p not in mag_info]
+            else:
+                ok = limit_cross_camera_magnification(
+                    list(counts), self.images, self.intrinsics, self.poses,
+                    self.viewgraph_max_magnification, device=self.device,
+                )  # fmt: skip
             counts = {p: counts[p] for p in ok}
         added = top_up_low_degree(self.viewgraph, counts, cfg["min_degree"], lo, hi)
         return added or None
@@ -1361,30 +1661,85 @@ class EPOLM(EPO):
                 )
         if draw not in ("random", "balanced"):
             raise ValueError(f"draw must be 'random' or 'balanced', got {draw!r}")
-        if max_pairs is not None and 0 < max_pairs < vg.shape[0]:
-            gen = torch.Generator().manual_seed(self.seed)
-            if draw == "balanced":
-                W = self._pair_w
-                w = None if W is None else W[vg[:, 0], vg[:, 1]].cpu()
-                pairs = vg[:, :2].cpu()
-                keep = _balanced_draw(
-                    pairs, self.num_images, max_pairs, gen, w,
-                    protect=self._bridge_mask(pairs),
-                )  # fmt: skip
+        keep_att = getattr(self, "_keep_rows", False)
+        extra = self._attach_rows() if keep_att else None
+        vg_cap = max_pairs if (max_pairs is not None and max_pairs > 0) else None
+        if vg_cap is not None:
+            if extra is not None and extra.shape[0] > 0:
+                bm = self._bridge_mask(vg[:, :2].cpu()) if vg.shape[0] > 0 else None
+                n_bridge = 0 if bm is None else int(bm.sum())
+                min_ord = min(int(vg.shape[0]), max(n_bridge, max(1, int(vg_cap) // 2)))
+                extra_pair_cap = max(0, int(vg_cap) - min_ord)
+                # Sample undirected attachment pairs together so both
+                # directions stay paired and total unique pairs <= max_pairs.
+                pair_rows = {}
+                for ri, (w_i, t_i) in enumerate(extra[:, :2].tolist()):
+                    key = (w_i, t_i) if w_i < t_i else (t_i, w_i)
+                    pair_rows.setdefault(key, []).append(ri)
+                pair_groups = list(pair_rows.values())
+                if extra_pair_cap < len(pair_groups):
+                    if extra_pair_cap == 0:
+                        extra = extra[:0]
+                        n_extra_pairs = 0
+                    else:
+                        gen_e = torch.Generator().manual_seed(self.seed)
+                        pick_g = (
+                            torch.randperm(len(pair_groups), generator=gen_e)[
+                                :extra_pair_cap
+                            ]
+                            .sort()
+                            .values.tolist()
+                        )
+                        pick_rows = sorted(r for gi in pick_g for r in pair_groups[gi])
+                        extra = extra[
+                            torch.tensor(
+                                pick_rows, dtype=torch.long, device=extra.device
+                            )
+                        ]
+                        n_extra_pairs = len(pick_g)
+                else:
+                    n_extra_pairs = len(pair_groups)
+                vg_cap = max(0, int(vg_cap) - n_extra_pairs)
+        if vg_cap is not None and 0 <= vg_cap < vg.shape[0]:
+            if vg_cap == 0:
+                vg = vg[:0]
             else:
-                keep = torch.randperm(vg.shape[0], generator=gen)[:max_pairs]
-            vg = vg[keep.to(vg.device)]
-        self.pairs_drawn = int(vg.shape[0])  # the pairs that get rows
-        self._drawn_pairs = vg[:, :2]  # exported as pairs.json
-        self._build_pair_rows(vg)
+                gen = torch.Generator().manual_seed(self.seed)
+                if draw == "balanced":
+                    W = self._pair_w
+                    w = None if W is None else W[vg[:, 0], vg[:, 1]].cpu()
+                    pairs = vg[:, :2].cpu()
+                    keep = _balanced_draw(
+                        pairs, self.num_images, vg_cap, gen, w,
+                        protect=self._bridge_mask(pairs),
+                    )  # fmt: skip
+                else:
+                    keep = torch.randperm(vg.shape[0], generator=gen)[:vg_cap]
+                vg = vg[keep.to(vg.device)]
+        drawn = vg[:, :2]
+        if extra is not None and extra.shape[0] > 0:
+            att_unique = sorted(
+                {
+                    (w_i, t_i) if w_i < t_i else (t_i, w_i)
+                    for w_i, t_i in extra[:, :2].tolist()
+                }
+            )
+            att_t = torch.tensor(att_unique, dtype=vg.dtype, device=vg.device).view(
+                -1, 2
+            )
+            drawn = torch.cat([drawn, att_t], dim=0)
+        self.pairs_drawn = int(drawn.shape[0])  # the pairs that get rows
+        self._drawn_pairs = drawn  # exported as pairs.json
+        self._build_pair_rows(vg, extra=extra)
 
-    def _build_pair_rows(self, vg):
+    def _build_pair_rows(self, vg, extra=None):
         """Rows, depth flag and cost normaliser for the pairs ``vg`` (plus
         ``magnified_attach``'s level rows once they are on).
         """
         src_ok = None if self.query_depth else self.fixed_mask
         keep = getattr(self, "_keep_rows", False)
-        extra = self._attach_rows() if keep else None
+        if extra is None and keep:
+            extra = self._attach_rows()
         self._rows = build_rows(
             vg, self.num_images, self._n_cam, self.device,
             free_depth=self.free_mask, src_ok=src_ok, ext=self._lm_ext, extra=extra,
@@ -1400,9 +1755,18 @@ class EPOLM(EPO):
                 w = torch.where(r["row_tag"] >= 0, torch.ones_like(w), w)
             r["w"] = w
             self.num_pairs = float(self._pair_w[vg[:, 0], vg[:, 1]].sum())
-        if keep:
+        if keep and "row_tag" in self._rows:
             self._level_row_attrs(self._rows)
-            self.num_pairs += int((self._rows["row_tag"] >= 0).sum())
+            att_idx = (self._rows["row_tag"] >= 0).nonzero().squeeze(1)
+            if att_idx.numel() > 0:
+                s_att = self._rows["src"][att_idx].tolist()
+                t_att = self._rows["tgt"][att_idx].tolist()
+                self.num_pairs += len(
+                    {
+                        (a, b) if a < b else (b, a)
+                        for a, b in zip(s_att, t_att, strict=True)
+                    }
+                )
 
     def _active_mask(self, depth: bool, fix_first_pose: bool) -> torch.Tensor:
         """Boolean mask of the dense-system parameters the solver may move.
@@ -1455,12 +1819,22 @@ class EPOLM(EPO):
         chunk_rows,
         landmarks=True,
         row_cost=None,
+        depth_only=False,
+        scale_only=False,
     ):  # noqa: D417
         """Full-batch cost and, optionally, the normal equations.
 
         The single entry point to :func:`lm_system`: every Jacobian pass and
         every line-search probe reads the same geometry from here.
         """
+        pose_only = bool(
+            getattr(self, "_hold_intr", False)
+            and getattr(self, "_fstage", None) is not None
+        )
+        img_lens = getattr(self, "_img_lens", None)
+        scale_lens = (
+            (img_lens, self._n_lens) if scale_only and img_lens is not None else None
+        )
         cost, H, g, land = lm_system(
             params,
             self._geo(),
@@ -1476,23 +1850,28 @@ class EPOLM(EPO):
             landmarks=landmarks,
             backend=self.lm_backend,
             row_cost=row_cost,
+            depth_only=depth_only,
+            pose_only=pose_only,
+            scale_only=scale_only,
+            scale_lens=scale_lens,
         )
+        cam_jac = need_jac and not depth_only
         if getattr(self, "_prior_on", False):
             cp, Hp, gp = camera_prior(
-                params, self._prior_ref, self._prior_sigma, self.n_params, need_jac
+                params, self._prior_ref, self._prior_sigma, self.n_params, cam_jac
             )
             cost = cost + cp
-            if need_jac:
+            if cam_jac:
                 H = H + torch.diag(Hp)
                 g = g + gp
         if getattr(self, "_pp_prior", None) is not None:
             ref, weight, axes = self._pp_prior
             off = self._n_pose + 3 * self._n_cam  # cx block (layout: alpha k1 k2 cx cy)
             cp, Hp, gp = principal_point_prior(
-                params, ref, weight, axes, self.n_params, off, need_jac
+                params, ref, weight, axes, self.n_params, off, cam_jac
             )
             cost = cost + cp
-            if need_jac:
+            if cam_jac:
                 H = H + torch.diag(Hp)
                 g = g + gp
         return cost, H, g, land
@@ -1505,12 +1884,13 @@ class EPOLM(EPO):
         export use.
         """
         dt = self.dt_fields.params
-        if getattr(self, "_lvl_dt", None) is not None:
+        lvl_dt = getattr(self, "_lvl_dt", None)
+        if lvl_dt is not None and lvl_dt.shape[-2:] == dt.shape[-2:]:
             # magnified_attach: the magnified images' level-k fields after
             # the images' own (rows["dt_idx"] index into both).
-            key = (id(dt), id(self._lvl_dt))
+            key = (id(dt), id(lvl_dt))
             if getattr(self, "_geo_cache", None) is None or self._geo_cache[0] != key:
-                self._geo_cache = (key, torch.cat([dt, self._lvl_dt]))
+                self._geo_cache = (key, torch.cat([dt, lvl_dt]))
             dt = self._geo_cache[1]
         geo = {
             "k_params": self.intrinsics.k_params,
@@ -1574,8 +1954,7 @@ class EPOLM(EPO):
             }
         shape = (self._rows["src"].shape[0], xy.shape[1])
         if getattr(self, "_ph", None) is None or tuple(self._ph.shape) != shape:
-            self._ph = torch.zeros(shape, device=self.device, dtype=torch.float32)
-        self._ph.zero_()  # the reference reads the plain residual
+            self._ph = torch.empty(shape, device=self.device, dtype=torch.float32)
         pw = None
         if cfg["weight"] is not None:  # the lanes' cost weights too
             pw = getattr(self, "_pw", None)
@@ -1699,20 +2078,168 @@ class EPOLM(EPO):
         return torch.tensor(group, device=self.device)
 
     # ------------------------------------------------------------------
-    # Magnified lens: matched-scale map -> magnified rows (``magnified_attach``)
+    # Magnified cross-scale pairs: matched-scale rows (``magnified_attach``)
     # ------------------------------------------------------------------
-    def _magnified_lenses(self, mode):
-        """The lenses the cross-camera magnification limit mostly cuts off.
+    @staticmethod
+    def _safe_pyramid_level(h, w, ratio, min_side=32):
+        """Largest pyramid level ``k >= 0`` nearest ``log2(ratio)`` whose pooled
+        image keeps ``min(h, w) // 2^k >= min_side`` (prevents Canny padding
+        failures on small targets or extreme scale ratios).
+        """
+        k_req = max(1, int(round(math.log2(max(float(ratio), 1.0)))))
+        km = 0
+        while min(int(h), int(w)) // (1 << (km + 1)) >= min_side:
+            km += 1
+        return min(k_req, km)
 
-        A lens is magnified when more than half of the cross-camera pairs
-        touching it were dropped by the limit with that lens as the more
-        magnified view (signed median ``m``, ``helpers.reprojection.
-        pair_magnification``). GT-free; on the 63 benchmark scenes exactly the
-        two TerraSky3D tele lenses fire (next highest fraction 0.10). Returns
-        ``None`` or a dict: ``tele`` ((N,) bool), ``pairs`` (every cross pair
-        of a magnified-lens image and a non-magnified one, as ``(map image,
-        magnified image, level k = round(log2 ratio))``), ``kept`` (whether
-        the limit kept the pair), ``lenses`` and ``mode``.
+    def _pre_limit_keep_nodes(self, pre):
+        """Image names in connected components of size >= 3 in ``pre``."""
+        pre_adj = {}
+        for i, j in pre:
+            pre_adj.setdefault(i, []).append(j)
+            pre_adj.setdefault(j, []).append(i)
+        seen, keep_nodes = set(), set()
+        for name in self.images:
+            if name in seen:
+                continue
+            stack, comp = [name], []
+            while stack:
+                node = stack.pop()
+                if node in seen:
+                    continue
+                seen.add(node)
+                comp.append(node)
+                stack.extend(pre_adj.get(node, ()))
+            if len(comp) >= 3:
+                keep_nodes.update(comp)
+        return keep_nodes
+
+    def _eligible_mag_pairs(self, pairs, camera=None):
+        """Partition ``pairs`` by cross-camera magnification eligibility (<= 32x).
+
+        Measures magnification in the reverse direction as a fallback whenever
+        the forward direction has insufficient co-visible samples (returns 1.0)
+        so filename ordering cannot bypass the magnification or 32x limits.
+
+        Returns ``(eligible, mag_info, too_high)`` where ``too_high`` is the
+        set of cross-camera pairs with ratio ``> 32.0``, ``eligible`` retains
+        all other pairs, and ``mag_info`` maps each cross-camera pair with
+        ``viewgraph_max_magnification < r <= 32.0`` to ``(r, m)``.
+        """
+        ratio_max = self.viewgraph_max_magnification
+        cam_of = {n: self.images[n]["cam_id"] for n in self.images}
+        cross = [p for p in pairs if cam_of[p[0]] != cam_of[p[1]]]
+        if not cross:
+            return list(pairs), {}, set()
+        kw = {"device": self.device}
+        if camera is not None:
+            kw["camera"] = camera
+        both = pair_magnification(
+            cross, self.images, self.intrinsics, self.poses, return_both=True, **kw
+        )
+        if isinstance(both, tuple):
+            r, m = both
+        else:
+            r = both
+            m = pair_magnification(
+                cross, self.images, self.intrinsics, self.poses, signed=True, **kw
+            )
+        r_list = r.tolist()
+        m_list = m.tolist()
+        unmeas = [
+            idx_u
+            for idx_u, (ri, mi) in enumerate(zip(r_list, m_list, strict=True))
+            if ri == 1.0 and mi == 1.0
+        ]
+        if unmeas:
+            rev_cross = [(cross[u][1], cross[u][0]) for u in unmeas]
+            rev_both = pair_magnification(
+                rev_cross,
+                self.images,
+                self.intrinsics,
+                self.poses,
+                return_both=True,
+                **kw,
+            )
+            if isinstance(rev_both, tuple):
+                r_rev, m_rev = rev_both
+            else:
+                r_rev = rev_both
+                m_rev = pair_magnification(
+                    rev_cross,
+                    self.images,
+                    self.intrinsics,
+                    self.poses,
+                    signed=True,
+                    **kw,
+                )
+            for u, rr, mr in zip(unmeas, r_rev.tolist(), m_rev.tolist(), strict=True):
+                if rr > 1.0 and mr > 0.0:
+                    r_list[u] = rr
+                    m_list[u] = 1.0 / mr
+        too_high = set()
+        mag_info = {}
+        for p, ri, mi in zip(cross, r_list, m_list, strict=True):
+            if ri > 32.0:
+                too_high.add(p)
+            elif ratio_max and ri > ratio_max:
+                mag_info[p] = (ri, mi)
+        eligible = [p for p in pairs if p not in too_high]
+        return eligible, mag_info, too_high
+
+    def _compute_viewgraph(self, *args, **kwargs):
+        """Build the ordinary viewgraph without dropping small camera groups
+        solely because their cross-camera links exceeded the magnification
+        limit (those verified links are restored as scale-matched rows).
+        """
+        super()._compute_viewgraph(*args, **kwargs)
+        pre = getattr(self, "viewgraph_pre_limit", None)
+        if (
+            not getattr(self, "_magnified_attach", None)
+            or not pre
+            or not self.viewgraph_max_magnification
+            or self.viewgraph_path is not None
+        ):
+            return
+        cam_of = {n: self.images[n]["cam_id"] for n in self.images}
+        if not any(cam_of[i] != cam_of[j] for i, j in pre):
+            return
+        # Connected components over the eligible (<= 32x) pre-limit graph: keep
+        # every ordinary (<= ratio_max) pair in a >= 3 eligible group.
+        eligible, mag_info, _ = self._eligible_mag_pairs(pre)
+        keep_nodes = self._pre_limit_keep_nodes(eligible)
+        ord_pairs = [
+            p
+            for p in eligible
+            if p[0] in keep_nodes and p[1] in keep_nodes and p not in mag_info
+        ]
+        ord_pairs.sort(key=lambda x: (x[0], x[1]))
+        if ord_pairs == self.viewgraph:
+            return
+        self.viewgraph = ord_pairs
+        adj = {}
+        for i, j in self.viewgraph:
+            adj.setdefault(i, []).append(j)
+            adj.setdefault(j, []).append(i)
+        self.adj_list = adj
+        self.len_viewgraph = len(self.viewgraph)
+        self.images_not_in_viewgraph = set(self.images.keys()) - set(adj.keys())
+        if self.bridge_pairs:
+            self.bridge_pairs &= {tuple(sorted(p)) for p in self.viewgraph}
+
+    def _magnified_lenses(self, mode):
+        """Verified cross-camera pairs dropped by the magnification limit.
+
+        Domain-agnostic: every verified cross-camera pair in
+        ``viewgraph_pre_limit`` whose scale ratio ``r`` exceeds
+        ``viewgraph_max_magnification`` (up to 32x) becomes two scale-matched
+        directed rows:
+          - coarse -> pooled magnified target at level ``k = safe_k(t, r)``,
+          - magnified -> coarse target at level ``0`` (already at coarse scale,
+            directly constraining the magnified view's depth).
+
+        Returns ``None`` when no cross-camera pair exceeds the limit (leaving
+        all single-camera and scale-compatible scenes completely untouched).
         """
         pre = getattr(self, "viewgraph_pre_limit", None)
         ratio_max = self.viewgraph_max_magnification
@@ -1723,45 +2250,41 @@ class EPOLM(EPO):
         ):
             return None
         cam_of = {n: self.images[n]["cam_id"] for n in self.images}
-        cross = [p for p in pre if cam_of[p[0]] != cam_of[p[1]]]
-        if not cross:
+        if not any(cam_of[p[0]] != cam_of[p[1]] for p in pre):
             return None
-        kw = {"device": self.device}
-        r = pair_magnification(cross, self.images, self.intrinsics, self.poses, **kw)
-        m = pair_magnification(
-            cross, self.images, self.intrinsics, self.poses, signed=True, **kw
-        )
+        eligible, mag_info, _ = self._eligible_mag_pairs(pre)
+        keep_nodes = self._pre_limit_keep_nodes(eligible)
+        idx = self.image_id_map
+        tele = torch.zeros(self.num_images, dtype=torch.bool, device=self.device)
+        pairs, kept = [], []
+        seen_dir = set()
+        for (i, j), (ri, mi) in mag_info.items():
+            if i not in keep_nodes or j not in keep_nodes:
+                continue
+            w_name, t_name = (i, j) if mi > 1.0 else (j, i)
+            wi, ti = idx[w_name], idx[t_name]
+            k = max(1, int(round(math.log2(max(float(ri), 1.0)))))
+            tele[ti] = True
+            if (wi, ti) not in seen_dir:
+                pairs.append((wi, ti, k))
+                kept.append(False)
+                seen_dir.add((wi, ti))
+            if (ti, wi) not in seen_dir:
+                pairs.append((ti, wi, 0))
+                kept.append(False)
+                seen_dir.add((ti, wi))
         lens = self._lens_groups().tolist()
         cam_idx = self.intrinsics.image_to_tensor_idx
         lens_of = {n: lens[cam_idx[c]] for n, c in cam_of.items()}
-        tot, mag = {}, {}
-        for (i, j), ri, mi in zip(cross, r.tolist(), m.tolist(), strict=True):
-            li, lj = lens_of[i], lens_of[j]
-            for L in {li, lj}:
-                tot[L] = tot.get(L, 0) + 1
-            if ri > ratio_max and li != lj:
-                L = lj if mi > 1 else li
-                mag[L] = mag.get(L, 0) + 1
-        lenses = sorted(L for L in tot if mag.get(L, 0) > 0.5 * tot[L])
-        self.magnified_info = {"magnified_lenses": lenses}
-        if not lenses:
+        lenses = sorted({lens_of[n] for n in self.images if bool(tele[idx[n]])})
+        self.magnified_info = {
+            "magnified_lenses": lenses,
+            "magnified_images": int(tele.sum()),
+            "attach_pairs": len(pairs),
+            "attach_pairs_dropped": len(pairs),
+        }
+        if not pairs:
             return None
-        idx = self.image_id_map
-        tele = torch.zeros(self.num_images, dtype=torch.bool, device=self.device)
-        for n in self.images:
-            tele[idx[n]] = lens_of[n] in lenses
-        pairs, kept = [], []
-        for (i, j), ri in zip(cross, r.tolist(), strict=True):
-            ti, tj = bool(tele[idx[i]]), bool(tele[idx[j]])
-            if ti == tj:
-                continue
-            w, t = (j, i) if ti else (i, j)
-            pairs.append((idx[w], idx[t], int(round(math.log2(ri)))))
-            kept.append(ri <= ratio_max)
-        self.magnified_info.update(
-            magnified_images=int(tele.sum()), attach_pairs=len(pairs),
-            attach_pairs_dropped=len(pairs) - sum(kept),
-        )  # fmt: skip
         return {
             "tele": tele,
             "pairs": pairs,
@@ -1775,20 +2298,33 @@ class EPOLM(EPO):
 
         Level ``k``: the image ``k`` times 2x2 average-pooled, edges of the
         current detector, exact EDT, replicate-padded to the canvas of
-        ``dt_fields`` (appended after it in :meth:`_geo`). Matching the wide
-        view against the level of the magnified view's scale space closest to
-        their resolution ratio follows Dufournaud, Schmid, Horaud, "Matching
-        images with different resolutions", CVPR 2000. The pooled images and
-        their edge maps are kept (``_lvl_src``) for ``oriented``'s level
-        fields.
+        ``dt_fields`` (appended after it in :meth:`_geo`). Pyramid levels are
+        clamped to keep ``min(h, w) // 2^k >= 32`` at the active working
+        resolution so Canny never runs on degenerate dimensions.
         """
         names = sorted(self.image_id_map, key=self.image_id_map.get)
         Hc, Wc = self.dt_fields.params.shape[-2:]
+        eff_ks = []
+        for _, t, k in self._mag["pairs"]:
+            if k > 0:
+                h, ww = self.images[names[t]]["image"].shape[-2:]
+                km = 0
+                while min(h, ww) // (1 << (km + 1)) >= 32:
+                    km += 1
+                k = min(k, km)
+            eff_ks.append(k)
+        self._lvl_pair_k = eff_ks
         # Matched-scale rows (the wide view against the level of the magnified
         # view's scale space nearest the resolution ratio) are inspired by
         # Dufournaud, Schmid, Horaud, "Matching images with different
         # resolutions", CVPR 2000.
-        need = sorted({(t, k) for _, t, k in self._mag["pairs"] if k > 0})
+        need = sorted(
+            {
+                (t, ek)
+                for (_, t, _), ek in zip(self._mag["pairs"], eff_ks, strict=True)
+                if ek > 0
+            }
+        )
         fields, hws, self._lvl_slot, self._lvl_src = [], [], {}, []
         for t, k in need:
             im = self.images[names[t]]["image"].to(self.device).float()[None]
@@ -1824,26 +2360,45 @@ class EPOLM(EPO):
         lvl = torch.zeros_like(tgt)
         dt_idx = tgt.clone()
         hw_t = self.images_hw.params[tgt].clone()
+        eff_ks = getattr(self, "_lvl_pair_k", None)
         for r in (tag >= 0).nonzero().squeeze(1).tolist():
-            _, t, k = self._mag["pairs"][int(tag[r])]
-            if k > 0:
+            q = int(tag[r])
+            _, t, k_req = self._mag["pairs"][q]
+            k = eff_ks[q] if eff_ks is not None and q < len(eff_ks) else k_req
+            if k > 0 and (t, k) in self._lvl_slot:
                 slot = self._lvl_slot[(t, k)]
                 lvl[r], dt_idx[r], hw_t[r] = k, n + slot, self._lvl_hw[slot]
         rows.update(lvl=lvl, dt_idx=dt_idx, hw_t=hw_t)
 
     def _attach_rows(self):
-        """``(m, 5)`` extra rows map image -> magnified image of the pairs the
-        magnification limit dropped and that are not in the current viewgraph,
-        tagged by pair.
+        """``(m, 5)`` extra rows of the pairs the magnification limit dropped
+        that are not in the current viewgraph, excluding dropped images and
+        fixed-fixed pairs, tagged by pair.
         """
         cams = self.images_cams_ids[:, 1].tolist()
         listed = {(min(i, j), max(i, j)) for i, j in self.viewgraph_ids[:, :2].tolist()}
+        dropped = getattr(self, "dropped_mask", None)
+        drop_set = (
+            set(dropped.nonzero().squeeze(1).tolist())
+            if dropped is not None and bool(dropped.any())
+            else set()
+        )
+        fixed = getattr(self, "fixed_mask", None)
+        fix_set = (
+            set(fixed.nonzero().squeeze(1).tolist())
+            if fixed is not None and bool(fixed.any())
+            else set()
+        )
         out = [
             (w, t, cams[w], cams[t], q)
             for q, ((w, t, _), kept) in enumerate(
                 zip(self._mag["pairs"], self._mag["kept"], strict=True)
             )
-            if not kept and (min(w, t), max(w, t)) not in listed
+            if not kept
+            and (min(w, t), max(w, t)) not in listed
+            and w not in drop_set
+            and t not in drop_set
+            and not (w in fix_set and t in fix_set)
         ]  # fmt: skip
         return torch.tensor(out, dtype=torch.long, device=self.device).view(-1, 5)
 
@@ -1861,26 +2416,37 @@ class EPOLM(EPO):
         """
         land, H, g = state["land"], state["H"], state["g"]
         C, n_c = self._n_lens, H.shape[0]
-        cams = self._lens[self.images_cams_ids[:, 1]]
-        onehot = torch.nn.functional.one_hot(cams, C).double()
-        h_s = land["h"].sum(1).double() @ onehot
-        g_s = land["g"].sum(1).double() @ onehot
-        plans, key = land["plans"], ("lens_scale", C)
-        if key not in plans:
-            row_img = torch.cat(
-                [idx.repeat_interleave(w) for idx, w, _ in land["buckets"]]
+        cams = getattr(self, "_img_lens", None)
+        if cams is None:
+            cams = self._lens[self.images_cams_ids[:, 1]]
+        cached = state.get("_scale_cache")
+        if cached is None:
+            if "Hcs" in land:
+                h_s, g_s, Hcs = land["h_s"], land["g_s"], land["Hcs"]
+            else:
+                onehot = torch.nn.functional.one_hot(cams, C).double()
+                h_s = land["h"].sum(1).double() @ onehot
+                g_s = land["g"].sum(1).double() @ onehot
+                plans, key = land["plans"], ("lens_scale", C)
+                if key not in plans:
+                    row_img = torch.cat(
+                        [idx.repeat_interleave(w) for idx, w, _ in land["buckets"]]
+                    )
+                    plans[key] = scatter_plan(land["gidx"] * C + cams[row_img])
+                V = land["V"]
+                Hcs = torch.zeros((n_c + 1) * C, device=V.device, dtype=V.dtype)
+                scatter_add(Hcs, plans[key], V.sum(1) * land["v_scale"])
+                Hcs = Hcs.view(n_c + 1, C)[:n_c].double()
+            Ha = torch.cat(
+                [torch.cat([H, Hcs], 1), torch.cat([Hcs.T, torch.diag(h_s)], 1)], 0
             )
-            plans[key] = scatter_plan(land["gidx"] * C + cams[row_img])
-        V = land["V"]
-        Hcs = torch.zeros((n_c + 1) * C, device=V.device, dtype=V.dtype)
-        scatter_add(Hcs, plans[key], V.sum(1) * land["v_scale"])
-        Hcs = Hcs.view(n_c + 1, C)[:n_c].double()
-        Ha = torch.cat(
-            [torch.cat([H, Hcs], 1), torch.cat([Hcs.T, torch.diag(h_s)], 1)], 0
-        )
+            ga = torch.cat([g, g_s])
+            cached = (Ha, ga)
+            state["_scale_cache"] = cached
+        Ha, ga = cached
         s_act = torch.ones(C, dtype=torch.bool, device=H.device)
         s_act[self._scale_gauge_cam] = False
-        ga, act = torch.cat([g, g_s]), torch.cat([active, s_act])
+        act = torch.cat([active, s_act])
         delta = solve_damped(Ha, ga, state["lam"], act)
         da = delta[n_c:][cams][:, None] * self.pad_masks.params
         return delta[:n_c], da.to(state["params"]["a"].dtype)
@@ -2027,8 +2593,10 @@ class EPOLM(EPO):
         zero = torch.zeros(self.n_cam_params, dtype=torch.float64, device=self.device)
         lam = 1e-3
         self._photo_stage(params, clamp_max, chunk_rows)
-        cost, _, _, land = self._jacobian(params, True, None, kw)
-        for _ in range(iters):
+        cost, _, _, land = self._evaluate(
+            params, True, landmarks=True, row_cost=None, depth_only=True, **kw
+        )
+        for it in range(iters):
             floor = 1e-5 * land["h"].max().clamp(min=1e-30)
             dl = -land["g"] / (land["h"] * (1 + lam) + floor)
             cand = self._retract(params, (zero, dl))
@@ -2036,9 +2604,17 @@ class EPOLM(EPO):
             c_new = self._evaluate(cand, False, row_cost=row_cost, **kw)[0]
             if float(c_new) < float(cost):
                 params, lam = cand, max(lam / 10, 1e-6)
-                # The Jacobian pass reuses the trial point's row costs, as
-                # the LM loop's _refresh does.
-                cost, _, _, land = self._jacobian(params, True, row_cost, kw)
+                if it + 1 < iters:
+                    # The depth-only pass reuses the trial point's row costs,
+                    # as the LM loop's _refresh does.
+                    cost, _, _, land = self._evaluate(
+                        params,
+                        True,
+                        landmarks=True,
+                        row_cost=row_cost,
+                        depth_only=True,
+                        **kw,
+                    )
             else:
                 lam *= 10
         return params
@@ -2149,46 +2725,109 @@ class EPOLM(EPO):
         """
         # One graph lookup per line search: its key walks every row and
         # per-image tensor, and nothing it covers changes between probes.
-        graph = None
-        if self._triton_rows():
-            graph = self._probe_graph(sorted(params), params, delta, cost_kw, reads)
         fs = getattr(self, "_fstage", None)
+        ps = None if fs is None else fs.get("_cur_probe_stats")
+        lst = None if fs is None else fs.get("list")
+        ho_list_ok = (lst is None) or ("csr_p" in lst)
+        ho = None if (fs is None or not ho_list_ok) else fs.get("handoff")
+        graph = None
+        graph_h = None
+        if self._triton_rows():
+            keys_p = sorted(params)
+            if ho is not None:
+                graph_h = self._probe_graph(
+                    keys_p, params, delta, cost_kw, reads, write_handoff=True
+                )
+            else:
+                graph = self._probe_graph(keys_p, params, delta, cost_kw, reads)
+        s_min = 1 / 64
         if fs is not None:
             # A smooth (featuremetric) residual: its Gauss-Newton step is not
             # the DT residual's 4-16x underestimate (unit steps, as Ceres' LM,
             # unless the stage's "s_max" lets the search lengthen them).
             s_max = fs.get("s_max", 1.0)
+            s_min = 1 / 8
 
-        def evaluate(sc):
-            return self._probe(params, delta, sc, cost_kw, graph)
+        def evaluate(sc, write_h=False):
+            nonlocal graph
+            if write_h and ho is not None:
+                res = self._probe(params, delta, sc, cost_kw, graph_h)
+                gen = ho["next_gen"]
+                ho["next_gen"] = gen + 1
+                ho["buf_gen"] = gen
+                ho["buf_pass"] = ho["pass_id"]
+                return res, gen
+            if ho is not None and graph is None and self._triton_rows():
+                graph = self._probe_graph(sorted(params), params, delta, cost_kw, reads)
+            return self._probe(params, delta, sc, cost_kw, graph), -1
 
         best_s = scale
-        best_p, best_c, best_r = evaluate(scale)
+        (best_p, best_c, best_r), best_gen = evaluate(scale, write_h=ho is not None)
+        if ps is not None:
+            ps["N_initial"] += 1
         read = torch.stack([best_c, cost])
         if check is not None:
             *check, bc, c0 = torch.cat([check, read]).tolist()
             if not check_ok(check):
+                if ps is not None:
+                    ps["N_discard"] += 1
+                if ho is not None:
+                    ho["buf_gen"] = -1
+                    ho["acc_gen"] = -1
+                    ho.pop("_cand_gen", None)
                 return None
         else:
             bc, c0 = read.tolist()
         if bc < c0:
             # The last length still helps: double while the cost keeps
-            # falling (the probe that stops it is discarded).
-            while best_s < s_max:
-                p2, c2, r2 = evaluate(best_s * 2)
-                c2f = c2.item()
-                if c2f >= bc:
-                    break
-                best_s, best_p, best_c, best_r, bc = best_s * 2, p2, c2, r2, c2f
+            # falling (the probe that stops it is discarded). In feature_stage,
+            # pause speculative super-unit expansion (scale >= 1) after 5
+            # consecutive failed attempts in the current pass. Speculative
+            # expand probes run with write_h=False so failed expansions leave
+            # the initial candidate's handoff buffer intact; a successful
+            # expansion sets best_gen=-1 so _jacobian falls back cleanly.
+            if fs is not None:
+                expanded = False
+                if best_s < s_max and best_s >= 1.0 and fs.get("_exp_fails", 0) >= 5:
+                    if ps is not None:
+                        ps["N_paused"] += 1
+                while best_s < s_max and (best_s < 1.0 or fs.get("_exp_fails", 0) < 5):
+                    (p2, c2, r2), g2 = evaluate(best_s * 2, write_h=False)
+                    if ps is not None:
+                        ps["N_expand"] += 1
+                    c2f = c2.item()
+                    if c2f >= bc:
+                        if not expanded and best_s >= 1.0:
+                            fs["_exp_fails"] = fs.get("_exp_fails", 0) + 1
+                        break
+                    expanded = True
+                    fs["_exp_fails"] = 0
+                    best_s, best_p, best_c, best_r, bc = best_s * 2, p2, c2, r2, c2f
+                    best_gen = g2
+            else:
+                while best_s < s_max:
+                    (p2, c2, r2), _ = evaluate(best_s * 2, write_h=False)
+                    c2f = c2.item()
+                    if c2f >= bc:
+                        break
+                    best_s, best_p, best_c, best_r, bc = best_s * 2, p2, c2, r2, c2f
         else:
-            # Too long: halve until the cost falls, down to 1/64. If none
+            if fs is not None:
+                fs["_exp_fails"] = 0
+            # Too long: halve until the cost falls, down to s_min. If none
             # helps, the caller rejects the step and raises the damping.
-            while best_s > 1 / 64:
+            while best_s > s_min:
                 best_s /= 2
-                best_p, best_c, best_r = evaluate(best_s)
+                (best_p, best_c, best_r), best_gen = evaluate(
+                    best_s, write_h=ho is not None
+                )
+                if ps is not None:
+                    ps["N_shrink"] += 1
                 bc = best_c.item()
                 if bc < c0:
                     break
+        if ho is not None:
+            ho["_cand_gen"] = best_gen
         return best_p, best_c, best_s, best_r, (bc, c0)
 
     def _probe(self, params, delta, scale, cost_kw, graph=None):
@@ -2221,7 +2860,9 @@ class EPOLM(EPO):
         )
         self._drop_graphs()
 
-    def _probe_graph(self, keys, params, delta, cost_kw, reads=None):
+    def _probe_graph(
+        self, keys, params, delta, cost_kw, reads=None, write_handoff=False
+    ):
         """The probe's graph for the current stage, captured on first use.
 
         Captured again whenever anything it bakes in changes
@@ -2229,12 +2870,17 @@ class EPOLM(EPO):
         Huber threshold, the rows and their weights, levels and bins, the
         per-image inputs (the fine stage replaces them; the mutual check and
         the release edit ``pad`` in place, which a replay sees), the cost
-        normaliser or the priors.
+        normaliser or the priors. With ``write_handoff``, captures into a
+        separate slot whose kernel populates the persistent featuremetric
+        handoff side buffer in place (never returned in graph outputs).
         """
         tensors = (*(params[k] for k in keys), *delta)
         key = self._pass_key(keys, tensors, cost_kw, reads)
-        if self._graph_key != key:
-            self._graph = None  # free the old graph's memory first
+        g_attr, k_attr = (
+            ("_graph_h", "_graph_h_key") if write_handoff else ("_graph", "_graph_key")
+        )
+        if getattr(self, k_attr, None) != key:
+            setattr(self, g_attr, None)  # free the old graph's memory first
             n = len(keys)
 
             def fn(*xs):
@@ -2246,9 +2892,17 @@ class EPOLM(EPO):
                 return (*(cand[k] for k in keys), cost, row_cost["c"], row_cost["cnt"])
 
             inputs = [*(params[k] for k in keys), *delta, self._scale_t[1.0]]
-            self._graph = ReplayGraph(fn, inputs)
-            self._graph_key = key
-        return self._graph
+            fs = getattr(self, "_fstage", None)
+            prev_hw = None if fs is None else fs.get("handoff_write")
+            if write_handoff and fs is not None and fs.get("handoff") is not None:
+                fs["handoff_write"] = fs["handoff"]["buf"]
+            try:
+                setattr(self, g_attr, ReplayGraph(fn, inputs, warmup=1))
+            finally:
+                if fs is not None:
+                    fs["handoff_write"] = prev_hw
+            setattr(self, k_attr, key)
+        return getattr(self, g_attr)
 
     def _pass_key(self, keys, tensors, cost_kw, reads=None):
         """What a graph of a pass over the rows bakes in (see
@@ -2267,16 +2921,70 @@ class EPOLM(EPO):
         the cost normaliser and the prior settings. Walks ~200 entries:
         valid only until the next change of the rows or inputs.
         """
-        prior = (getattr(self, "_prior_ref", None), self._pp_prior)
-        reads = (self._rows, self._geo(), *prior)
+        prior = (
+            getattr(self, "_prior_ref", None),
+            self._pp_prior,
+            getattr(self, "_img_lens", None),
+        )
+        geo = self._geo()
+        fs = geo.get("feat")
+        feat_reads = None
+        if fs is not None:
+            lst = fs.get("list")
+            list_reads = (
+                None
+                if lst is None
+                else (
+                    lst.get("idx"),
+                    lst.get("csr_p"),
+                    lst.get("csr_off"),
+                    lst["nidx"],
+                    lst["n_off"],
+                    lst.get("mask"),
+                    lst.get("live"),
+                    fs.get("list_generation", 0),
+                )
+            )
+            ho = fs.get("handoff")
+            feat_reads = (
+                fs["maps"],
+                fs["mask"],
+                fs["src"],
+                fs["scale"],
+                fs["pad"],
+                fs.get("cutoff_buf"),
+                None if "cutoff_buf" in fs else fs.get("cutoff"),
+                fs.get("ray_x"),
+                fs.get("ray_y"),
+                fs.get("ray_valid"),
+                fs.get("slot_map"),
+                None if ho is None else ho["buf"],
+                list_reads,
+            )
+        reads = (self._rows, geo, feat_reads, *prior)
         scalars = (self.num_pairs, self.n_params, self.sampled_depth.min_depth)
-        scalars += (getattr(self, "_prior_on", False), getattr(self, "_prior_sigma", 0))
+        scalars += (
+            getattr(self, "_prior_on", False),
+            getattr(self, "_prior_sigma", 0),
+            bool(
+                getattr(self, "_hold_intr", False)
+                and getattr(self, "_fstage", None) is not None
+            ),
+            int(getattr(self, "_n_lens", 0)),
+            bool(
+                fs is None
+                and dt_tgt_eligible(
+                    geo["dt_fields"], geo.get("dt_k", 1), geo.get("site")
+                )
+            ),
+        )
         return address_key(reads), scalars
 
     def _drop_graphs(self):
         """Free the probe, Jacobian and solve graphs, then their shared V."""
         self._graph = self._graph_key = None
-        self._jac_graphs, self._solve_graph = {}, None
+        self._graph_h = self._graph_h_key = None
+        self._jac_graphs, self._solve_graph = {}, {}
         self._last_h = None
         rows = getattr(self, "_rows", None)
         if rows is not None and "land_buf" in rows:
@@ -2297,7 +3005,9 @@ class EPOLM(EPO):
         n_v = self._rows["land_gidx"].shape[0] * self.edges_padded.params.shape[1]
         return n_v * 4 <= 2**30
 
-    def _jacobian(self, params, landmarks, row_cost, cost_kw, reads=None):
+    def _jacobian(
+        self, params, landmarks, row_cost, cost_kw, reads=None, scale_only=False
+    ):
         """``_evaluate(params, True, landmarks, row_cost)``: ``(cost, H, g,
         land)``, the same values, replayed from a CUDA graph on small systems
         (:meth:`_graphs_small`).
@@ -2311,42 +3021,119 @@ class EPOLM(EPO):
         overwrites: LM reads a pass's system only until the next pass.
         ``reads``: :meth:`_reads_key`, if the caller has it.
         """
+        can_scale = (
+            bool(scale_only)
+            and not landmarks
+            and self._triton_rows()
+            and getattr(self, "_fstage", None) is None
+            and getattr(self, "_img_lens", None) is not None
+        )
+        if scale_only and not can_scale:
+            landmarks = True
+        scale_only = can_scale
+
+        fs = getattr(self, "_fstage", None)
+        lst = None if fs is None else fs.get("list")
+        ho_list_ok = (lst is None) or ("csr_p" in lst)
+        ho = None if (fs is None or not ho_list_ok) else fs.get("handoff")
+        read_ho = bool(
+            ho is not None
+            and getattr(self, "_hold_intr", False)
+            and self._triton_rows()
+            and not scale_only
+            and row_cost is not None
+            and "c" in row_cost
+            and ho["acc_gen"] >= 0
+            and ho["acc_gen"] == ho["buf_gen"]
+            and ho["buf_pass"] == ho["pass_id"]
+        )
+        if ho is not None:
+            # Consume handoff at most once; any mismatch falls back cleanly.
+            ho["acc_gen"] = -1
+            ps = fs.get("_cur_probe_stats")
+            if ps is not None and row_cost is not None and "c" in row_cost:
+                ps["N_handoff_hit" if read_ho else "N_handoff_miss"] += 1
 
         def eager():
             return self._evaluate(
-                params, True, landmarks=landmarks, row_cost=row_cost, **cost_kw
+                params,
+                True,
+                landmarks=landmarks,
+                row_cost=row_cost,
+                scale_only=scale_only,
+                **cost_kw,
             )
 
-        if not self._graphs_small():
-            return eager()
-        if not row_cost or "c" not in row_cost:
-            row_cost = {}
-            self._evaluate(params, False, row_cost=row_cost, **cost_kw)
-        keys = sorted(params)
-        inputs = [*(params[k] for k in keys), row_cost["c"], row_cost["cnt"]]
-        key = self._pass_key(keys, inputs, cost_kw, reads)
-        ent = self._jac_graphs.get(landmarks)
-        if ent is None or ent[0] != key:
-            self._jac_graphs[landmarks] = [key, None]  # seen once
-            self._solve_graph = None  # it reads the old graph's buffers
-            return eager()
-        if ent[1] is None:
-            n, hold = len(keys), {}
-
-            def fn(*xs):
-                rc = {"c": xs[n], "cnt": xs[n + 1]}
-                p = dict(zip(keys, xs[:n], strict=True))
-                out = self._evaluate(
-                    p, True, landmarks=landmarks, row_cost=rc, **cost_kw
+        prev_hr = None if fs is None else fs.get("handoff_read")
+        if read_ho:
+            fs["handoff_read"] = ho["buf"]
+        try:
+            if landmarks and "land_buf" in self._rows:
+                buf = self._rows["land_buf"]
+                pose_only = bool(
+                    getattr(self, "_hold_intr", False)
+                    and getattr(self, "_fstage", None) is not None
                 )
-                hold["out"] = out  # the capture's: the graph's buffers
-                land = out[3] or {}
-                return (*out[:3], *(v for v in land.values() if torch.is_tensor(v)))
+                if not pose_only:
+                    buf["intr_zero"] = False
+                elif not buf.get("intr_zero") and "V" in buf:
+                    intr_rows = self._rows.get("land_intr")
+                    if intr_rows is None:
+                        lg = self._rows["land_gidx"]
+                        intr_rows = self._rows["land_intr"] = torch.nonzero(
+                            lg >= self._n_pose, as_tuple=False
+                        ).squeeze(1)
+                    if intr_rows.numel():
+                        buf["V"].index_fill_(0, intr_rows, 0.0)
+                    buf["intr_zero"] = True
+            if not self._graphs_small():
+                return eager()
+            if not row_cost or "c" not in row_cost:
+                row_cost = {}
+                self._evaluate(params, False, row_cost=row_cost, **cost_kw)
+            keys = sorted(params)
+            inputs = [*(params[k] for k in keys), row_cost["c"], row_cost["cnt"]]
+            key = self._pass_key(keys, inputs, cost_kw, reads)
+            gmode = (
+                (bool(landmarks), bool(scale_only), True)
+                if read_ho
+                else (bool(landmarks), bool(scale_only))
+            )
+            ent = self._jac_graphs.get(gmode)
+            if ent is None or ent[0] != key:
+                if (
+                    ent is not None
+                    and ent[1] is not None
+                    and isinstance(self._solve_graph, dict)
+                ):
+                    self._solve_graph.pop(id(ent[1]), None)
+                self._jac_graphs[gmode] = [key, None]  # seen once
+                return eager()
+            if ent[1] is None:
+                n, hold = len(keys), {}
 
-            ent[1] = ReplayGraph(fn, inputs, warmup=0, clone=False)
-            ent[1].result = hold["out"]
-        ent[1](*inputs)
-        return ent[1].result
+                def fn(*xs):
+                    rc = {"c": xs[n], "cnt": xs[n + 1]}
+                    p = dict(zip(keys, xs[:n], strict=True))
+                    out = self._evaluate(
+                        p,
+                        True,
+                        landmarks=landmarks,
+                        row_cost=rc,
+                        scale_only=scale_only,
+                        **cost_kw,
+                    )
+                    hold["out"] = out  # the capture's: the graph's buffers
+                    land = out[3] or {}
+                    return (*out[:3], *(v for v in land.values() if torch.is_tensor(v)))
+
+                ent[1] = ReplayGraph(fn, inputs, warmup=0, clone=False)
+                ent[1].result = hold["out"]
+            ent[1](*inputs)
+            return ent[1].result
+        finally:
+            if fs is not None:
+                fs["handoff_read"] = prev_hr
 
     def _solve(self, state, idx, schur):
         """The damped camera step (:func:`solve_damped`, or :func:`solve_schur`
@@ -2379,11 +3166,14 @@ class EPOLM(EPO):
              and e[1].result[1] is H),
             None,
         )  # fmt: skip
-        ent = self._solve_graph
         if owner is None:
             return eager()
+        if not isinstance(self._solve_graph, dict):
+            self._solve_graph = {}
+        oid = id(owner)
+        ent = self._solve_graph.get(oid)
         if ent is None or ent[0] is not owner or ent[1] is not idx or ent[2] != key:
-            self._solve_graph = [owner, idx, key, None]  # seen once
+            self._solve_graph[oid] = [owner, idx, key, None]  # seen once
             return eager()
         lam_t = torch.full((), lam, dtype=torch.float64, device=H.device)
         if ent[3] is None:
@@ -2417,6 +3207,9 @@ class EPOLM(EPO):
         # it would have without the deferral.
         state["defer"] = opts["line_search"]
         delta = self._direction(state, active, depth_active)
+        fs = getattr(self, "_fstage", None)
+        ps = None if fs is None else fs.get("_cur_probe_stats")
+        prev_scale = state["scale"]
         if opts["line_search"]:
             # The rows and inputs do not change within an iteration: one
             # walk of them keys this iteration's probe and Jacobian graphs.
@@ -2424,6 +3217,8 @@ class EPOLM(EPO):
             args = (state["params"], delta, state["cost"], state["scale"], cost_kw)
             found = self._line_search(*args, state.pop("check", None), reads)
             if found is None:
+                if ps is not None:
+                    ps["N_resolve"] += 1
                 state["eager"] = True
                 delta = self._direction(state, active, depth_active)
                 found = self._line_search(*args[:1], delta, *args[2:], reads=reads)
@@ -2436,6 +3231,16 @@ class EPOLM(EPO):
             # github.com/nvidia-isaac/cuNLS); the same float64 ops on the host.
             c_new, c_old = torch.stack([cost_new, state["cost"]]).tolist()
         accepted = c_new < c_old
+        if ps is not None:
+            ps["N_accepted" if accepted else "N_rejected"] += 1
+        ho = None if fs is None else fs.get("handoff")
+        if ho is not None:
+            cand_gen = ho.pop("_cand_gen", -1)
+            if accepted and opts["line_search"]:
+                ho["acc_gen"] = cand_gen
+            else:
+                ho["acc_gen"] = -1
+                ho["buf_gen"] = -1
         rel = (c_old - c_new) / c_old if accepted else 0.0
         if accepted:
             # The next direction needs H and g at the new point: the one
@@ -2444,13 +3249,26 @@ class EPOLM(EPO):
             # the old system with more damping.
             state["params"], state["cost"], state["probe"] = cand, cost_new, probe
             state["H"] = state["g"] = state["land"] = None
+            state.pop("_scale_cache", None)
             # Marquardt: trust the Gauss-Newton model more after a success,
             # less after a failure.
             if opts["lambda_update"]:
                 state["lam"] = max(state["lam"] / 10.0, opts["lambda_min"])
         elif opts["lambda_update"]:
             state["lam"] *= 10.0
+        if not accepted and fs is not None and opts["line_search"]:
+            # Do not carry the collapsed shrink floor into the next higher-
+            # damping iteration (M1); restart from min(1.0, prev_scale).
+            state["scale"] = min(1.0, prev_scale)
         return accepted, rel
+
+    def _phase_land_mode(self, phase, keep_h=False):
+        """Return ``(landmarks, scale_only)`` for ``phase``."""
+        if phase == 1:
+            return True, False
+        if self._scale_active(False):
+            return (True, False) if keep_h else (False, True)
+        return False, False
 
     def _run_stage(self, params, clamp_max, stage, step0, max_iters, auc, **o):
         """LM iterations for one clamp value; returns ``(params, step, auc_time)``.
@@ -2474,9 +3292,11 @@ class EPOLM(EPO):
         phase = 1 if o["schedule"] == "joint" and self._depth_free else 0
         fix = o["fix_first_pose"]
         active = self._active_mask(depth=phase == 1, fix_first_pose=fix)
-        land_on = phase == 1 or self._scale_active(phase == 1)
+        land_on, scale_on = self._phase_land_mode(phase, keep_h=keep_h)
         self._photo_stage(params, clamp_max, o["chunk_rows"])
-        cost, H, g, land = self._jacobian(params, land_on, None, cost_kw)
+        cost, H, g, land = self._jacobian(
+            params, land_on, None, cost_kw, scale_only=scale_on
+        )
         st = {"params": params, "cost": cost, "H": H, "g": g, "land": land}
         st.update(probe=None, active_idx=active.nonzero().squeeze(1))
         st.update(lam=o["lambda_init"], scale=1.0, n_small=0)
@@ -2486,9 +3306,9 @@ class EPOLM(EPO):
         # as a later pass may reuse the tensor): reading each one back would
         # stall the host behind the Jacobian pass every iteration.
         n0, costs = len(self.lm_log), []
-        last_h = None if not keep_h or land is None else land["h"]
+        last_h = land["h"] if keep_h and land is not None and "h" in land else None
         for step in range(step0 + 1, step0 + max_iters + 1):
-            if keep_h and st["land"] is not None:
+            if keep_h and st["land"] is not None and "h" in st["land"]:
                 last_h = st["land"]["h"]
             accepted, rel = self._lm_step(st, active, phase == 1, cost_kw, o)
             phase_done, switch = self._phase_end(st, accepted, rel, phase, o)
@@ -2498,7 +3318,7 @@ class EPOLM(EPO):
                 # in NVIDIA's cuNLS minimizer (github.com/nvidia-isaac/cuNLS,
                 # cunls/minimizer/minimizer.cu).
                 build = more and (switch or not phase_done)
-                self._refresh(st, phase, build, switch, cost_kw)
+                self._refresh(st, phase, build, switch, cost_kw, keep_h=keep_h)
             costs.append(st["cost"].detach().reshape(1).clone())
             log = (step, stage, phase, accepted, None, st["lam"], st["scale"])
             self.lm_log.append(log)
@@ -2514,7 +3334,7 @@ class EPOLM(EPO):
                 phase = 1
                 active = self._depth_phase(st, more, fix, cost_kw, o["lambda_init"])
         if keep_h:
-            if st["land"] is not None:
+            if st["land"] is not None and "h" in st["land"]:
                 last_h = st["land"]["h"]
             # Clone out of any ReplayGraph private CUDA pool before the next stage.
             self._last_h = None if last_h is None else last_h.clone()
@@ -2537,7 +3357,7 @@ class EPOLM(EPO):
         switch = done and phase == 0 and self._depth_free
         return done, switch and o["schedule"] != "pose"
 
-    def _refresh(self, st, phase, build, switch, cost_kw):
+    def _refresh(self, st, phase, build, switch, cost_kw, keep_h=False):
         """After an accepted step: the cost at the new point, and the system
         there when ``build`` (another iteration follows).
 
@@ -2545,22 +3365,33 @@ class EPOLM(EPO):
         NVIDIA's cuNLS minimizer (github.com/nvidia-isaac/cuNLS,
         cunls/minimizer/minimizer.cu). ``st["cost"]`` stays what the phase's
         Jacobian pass reports (see :meth:`_pass_cost`), bit for bit. At a
-        phase ``switch`` the pass is built with the depth terms.
+        phase ``switch`` the pass is built with the full depth terms.
         """
-        land_on = phase == 1 or self._scale_active(phase == 1)
-        land = (switch and self.depth_mode == "pixel") or land_on
+        cur = self._phase_land_mode(phase, keep_h=keep_h)
+        dst = (True, False) if (switch and self.depth_mode == "pixel") else cur
+        # Off Triton, scale_only falls back to full landmarks, so a switch keeps
+        # the same pass semantics without re-evaluating _pass_cost.
+        eff_cur = (
+            (True, False) if (cur == (False, True) and not self._triton_rows()) else cur
+        )
         if build:
             # The Jacobian pass reuses the trial point's residual evaluation,
             # as Caspar does (Martens et al., arXiv 2605.30583).
             cost, st["H"], st["g"], st["land"] = self._jacobian(
-                st["params"], land, st["probe"], cost_kw, st.pop("reads", None)
+                st["params"],
+                dst[0],
+                st["probe"],
+                cost_kw,
+                st.pop("reads", None),
+                scale_only=dst[1],
             )
-            if land == land_on:  # this phase's own pass
+            st.pop("_scale_cache", None)
+            if dst == eff_cur:  # this phase's own pass
                 st["cost"] = cost
                 return
-        st["cost"] = self._pass_cost(st, land_on, cost_kw)
+        st["cost"] = self._pass_cost(st, cur[0], cost_kw, scale_only=cur[1])
 
-    def _pass_cost(self, st, land_on, cost_kw):
+    def _pass_cost(self, st, land_on, cost_kw, scale_only=False):
         """The cost a Jacobian pass at ``st["params"]`` reports, without one.
 
         On the Triton path every pass scores all rows in one batch
@@ -2570,12 +3401,18 @@ class EPOLM(EPO):
         so it runs the pass.
         """
         if not self._triton_rows():
-            return self._evaluate(st["params"], True, landmarks=land_on, **cost_kw)[0]
+            return self._evaluate(
+                st["params"], True, landmarks=land_on, scale_only=scale_only, **cost_kw
+            )[0]
         return st["cost"]
 
     def _triton_rows(self):
         """Whether :func:`lm_system` runs the Triton row kernels (as it decides)."""
         fused = self.lm_backend == "triton" and self.depth_mode == "pixel"
+        fs = getattr(self, "_fstage", None)
+        if fs is not None and "maps" in fs:
+            c = int(fs["maps"].shape[-1])
+            fused = fused and c > 0 and (c & (c - 1) == 0)
         return on_triton(self.edges_padded.params, when=fused)
 
     def _depth_phase(self, st, more, fix, cost_kw, lambda_init):
@@ -2584,14 +3421,20 @@ class EPOLM(EPO):
         active mask.
 
         The system already has them when the last pose step was accepted
-        (:meth:`_refresh`), or, with several lenses, from the pose phase
-        (same point); otherwise it is rebuilt, unless no iteration follows.
+        (:meth:`_refresh`), or when full landmarks were already built;
+        otherwise (including after a ``scale_only`` pose phase) it is rebuilt,
+        unless no iteration follows.
         """
         st["lam"], st["scale"], st["n_small"] = lambda_init, 1.0, 0
-        if more and self.depth_mode == "pixel" and st["land"] is None:
+        if (
+            more
+            and self.depth_mode == "pixel"
+            and (st["land"] is None or "V" not in st["land"])
+        ):
             _, st["H"], st["g"], st["land"] = self._jacobian(
                 st["params"], True, None, cost_kw
             )
+            st.pop("_scale_cache", None)
         active = self._active_mask(depth=True, fix_first_pose=fix)
         st["active_idx"] = active.nonzero().squeeze(1)
         return active
@@ -2623,6 +3466,29 @@ class EPOLM(EPO):
             self._prior_on = False
             auc_time += dt
             cands.append(p)
+        # Basin-preserving candidate for multi-scale scenes: when high-scale
+        # cross-camera pairs were routed to matched-scale rows, also compete
+        # the unperturbed pre-GD initialization polished directly at the final
+        # coarse clamp so accurate initializations cannot be yanked into wide-
+        # clamp clutter false minima.
+        raw_snap = getattr(self, "_raw_params_snap", None)
+        if getattr(self, "_mag", None) is not None and raw_snap is not None:
+            raw_iters = min(20, caps[0], caps[2] - step)
+            if raw_iters > 0:
+                raw_p = {k: v.clone() for k, v in raw_snap.items()}
+                for k in params:
+                    if k not in raw_p:
+                        raw_p[k] = params[k].clone()
+                prev_hold = getattr(self, "_hold_intr", False)
+                self._hold_intr = False
+                self._prior_on = False
+                p_raw, step, dt = self._run_stage(
+                    raw_p, clamps[-1], len(clamps) - 1, step, raw_iters, auc, **o
+                )
+                self._hold_intr = prev_hold
+                auc_time += dt
+                cands.append(p_raw)
+        self._raw_params_snap = None
         best = self._select_start(cands, kw, mutual) if len(cands) > 1 else cands[0]
         return best, step, auc_time
 
@@ -2836,14 +3702,25 @@ class EPOLM(EPO):
             xy += source_shift(self._site, xy, pad)
         self._sync()
         self.rx_info[prefix + "t_tangent"] = time.perf_counter() - t0
-        t1 = time.perf_counter()
-        kw = {"clamp_max": clamp, "huber_delta": opts["huber_delta"]}
-        kw["chunk_rows"] = opts["chunk_rows"]
-        self._evaluate(params, True, landmarks=True, **kw)
-        self._evaluate(params, False, **kw)
-        self._evaluate(params, True, landmarks=False, **kw)
-        self._sync()
-        self._on_untimed += time.perf_counter() - t1
+        pkey = self._triton_prime_key(params)
+        if pkey is None or pkey not in _TRITON_PRIMED:
+            t1 = time.perf_counter()
+            kw = {"clamp_max": clamp, "huber_delta": opts["huber_delta"]}
+            kw["chunk_rows"] = opts["chunk_rows"]
+            self._evaluate(params, True, landmarks=True, **kw)
+            self._evaluate(params, False, **kw)
+            self._evaluate(params, True, landmarks=False, **kw)
+            if (
+                self._triton_rows()
+                and getattr(self, "_cam_scale", False)
+                and getattr(self, "_fstage", None) is None
+                and getattr(self, "_img_lens", None) is not None
+            ):
+                self._evaluate(params, True, landmarks=False, scale_only=True, **kw)
+            if pkey is not None:
+                _TRITON_PRIMED.add(pkey)
+            self._sync()
+            self._on_untimed += time.perf_counter() - t1
 
     def _append_oriented_levels(self, fields, cfg):
         """Append ``magnified_attach``'s level-slot oriented fields if present."""
@@ -2872,19 +3749,78 @@ class EPOLM(EPO):
             self._fine_grey = None
         return self._append_oriented_levels(fields, cfg), normals
 
+    def _triton_prime_key(self, params):
+        """Process-wide Triton kernel specialization key, or ``None`` off Triton."""
+        if not self._triton_rows():
+            return None
+        on = getattr(self, "_on", None)
+        fs = getattr(self, "_fstage", None)
+        dev_idx = self.edges_padded.params.device.index
+        dt = on["fields"] if on is not None else self.dt_fields.params
+        dt_k = 1 if on is None else int(on["k"])
+        site = getattr(self, "_site", None)
+        has_site = site is not None
+        has_ph = has_site and getattr(self, "_ph", None) is not None and fs is None
+        has_pw = has_ph and getattr(self, "_pw", None) is not None
+        dt_tgt = (fs is None) and dt_tgt_eligible(dt, dt_k, site)
+        groups = self._rows["groups"]
+        uniform_free = all(g[3] for g in groups) or not any(g[3] for g in groups)
+        has_ppt = bool(self._rows["ext"] and "lvl" in self._rows)
+        feat_c = fs["maps"].shape[-1] if fs is not None and "maps" in fs else 0
+        return (
+            dev_idx,
+            dt.dtype,
+            "k1" in params,
+            "k2" in params,
+            bool(self._rows["ext"]),
+            on is not None,
+            dt_k,
+            has_site,
+            has_ph,
+            has_pw,
+            getattr(self, "_edge_w", None) is not None and fs is None,
+            fs is not None,
+            feat_c,
+            fs is not None and fs.get("list") is not None,
+            fs is not None and fs.get("ray_x") is not None,
+            bool(getattr(self, "_depth_free", False)),
+            uniform_free,
+            dt_tgt,
+            has_ppt,
+            bool(getattr(self, "_hold_intr", False)),
+            bool(getattr(self, "_cam_scale", False)),
+        )
+
     def _prime_oriented(self, params, kw):
-        """Warm up the oriented row kernels once per object, outside timing."""
+        """Warm up the oriented row kernels once per specialization, outside timing."""
         if getattr(self, "_on_primed", False):
+            prev_key = getattr(self, "_on_primed_key", None)
+            if prev_key is None or prev_key == self._triton_prime_key(params):
+                return
+        pkey = self._triton_prime_key(params)
+        if pkey is not None and pkey in _TRITON_PRIMED:
+            self._on_primed = True
+            self._on_primed_key = pkey
             return
         self._sync()
         t0 = time.perf_counter()
-        # The oriented kernels specialise once per process (Triton: on
-        # the constexpr flags, not on the tensors); the fine stage's
-        # fields reuse the 512 px stage's specialisation.
+        # Prime the active kernel specialization (direct blocks below the
+        # per-target byte gate, target-major DT adjoint at or above it) once
+        # per process so transitions like 512 px -> 1024 px fine stay untimed.
         self._evaluate(params, True, landmarks=True, **kw)
         self._evaluate(params, False, **kw)
         self._evaluate(params, True, landmarks=False, **kw)
+        if (
+            self._triton_rows()
+            and getattr(self, "_cam_scale", False)
+            and getattr(self, "_fstage", None) is None
+            and getattr(self, "_img_lens", None) is not None
+        ):
+            self._evaluate(params, True, landmarks=False, scale_only=True, **kw)
+        if pkey is not None:
+            _TRITON_PRIMED.add(pkey)
         self._on_primed = True
+        self._on_primed_key = pkey
         self._sync()
         self._on_untimed = getattr(self, "_on_untimed", 0.0) + time.perf_counter() - t0
 
@@ -3165,7 +4101,11 @@ class EPOLM(EPO):
         ] if lo is not None else []  # fmt: skip
         up = [p for p in new if p in before]  # promoted low pairs
         new = [p for p in new if p not in before]
+        mag_added = 0
+        dropped_mag = []
+        mag_info = {}
         if self.viewgraph_max_magnification and magnification:
+            new_before = list(new)
             new, thin = (
                 limit_cross_camera_magnification(
                     ps, self.images, self.intrinsics, self.poses,
@@ -3173,15 +4113,167 @@ class EPOLM(EPO):
                     camera=camera,
                 ) if ps else [] for ps in (new, thin)
             )  # fmt: skip
-        new, thin = _drop_small_components(before, new, thin)
+            if getattr(self, "_magnified_attach", None) and (new_before or thin):
+                _, mi_all, too_high = self._eligible_mag_pairs(
+                    new_before + thin, camera=camera
+                )
+                bad = too_high | set(mi_all)
+                if bad:
+                    new = [p for p in new if p not in bad]
+                    thin = [p for p in thin if p not in bad]
+                mag_info = {p: mi_all[p] for p in new_before if p in mi_all}
+                dropped_mag = list(mag_info.keys())
+            else:
+                new_set = set(new)
+                dropped_mag = [p for p in new_before if p not in new_set]
+        attach_eligible = (
+            bool(getattr(self, "_magnified_attach", None))
+            and getattr(self, "depth_mode", None) == "pixel"
+            and not bool(
+                getattr(self, "fixed_mask", torch.zeros(1, dtype=torch.bool)).any()
+            )
+            and not bool(
+                getattr(self, "dropped_mask", torch.zeros(1, dtype=torch.bool)).any()
+            )
+        )
+        mag_active = (
+            getattr(self, "_mag", None) is not None
+            and getattr(self, "_attached", False)
+            and getattr(self, "_keep_rows", False)
+        )
+        if mag_active or (
+            attach_eligible
+            and (getattr(self, "_mag", None) is not None or bool(dropped_mag))
+        ):
+            if dropped_mag and not mag_info:
+                _, mag_info, _ = self._eligible_mag_pairs(dropped_mag, camera=camera)
+            elig_mag = [p for p in dropped_mag if p in mag_info]
+            existing_mag = []
+            if getattr(self, "_mag", None) is not None:
+                id_to_name = {v: k for k, v in self.image_id_map.items()}
+                existing_mag = [
+                    (id_to_name[w], id_to_name[t])
+                    for (w, t, _), kept in zip(
+                        self._mag["pairs"], self._mag["kept"], strict=True
+                    )
+                    if not kept
+                ]
+            keep_nodes = self._pre_limit_keep_nodes(
+                list(before) + existing_mag + new + thin + elig_mag
+            )
+            new = [p for p in new if p[0] in keep_nodes and p[1] in keep_nodes]
+            thin = [p for p in thin if p[0] in keep_nodes and p[1] in keep_nodes]
+            elig_mag = [
+                p for p in elig_mag if p[0] in keep_nodes and p[1] in keep_nodes
+            ]
+            if elig_mag:
+                if getattr(self, "_mag", None) is None:
+                    self._mag = {
+                        "tele": torch.zeros(
+                            self.num_images, dtype=torch.bool, device=self.device
+                        ),
+                        "pairs": [],
+                        "kept": [],
+                        "lenses": [],
+                        "mode": self._magnified_attach,
+                    }
+                    self._keep_rows = True
+                    self._attached = True
+                    self._frozen_pp_cams = []
+                    self._lvl_slot = {}
+                    self._lvl_pair_k = []
+                    self.magnified_info = {
+                        "magnified_lenses": [],
+                        "magnified_images": 0,
+                        "attach_pairs": 0,
+                        "attach_pairs_dropped": 0,
+                    }
+                mag_added = self._attach_retested_magnified(elig_mag, camera, mag_info)
+        else:
+            new, thin = _drop_small_components(before, new, thin)
         info["added"] = len(new)
+        if mag_added:
+            info["added_magnified"] = mag_added
         self._retest_apply(before, new, {p: counts[p] for p in thin}, up, lo, info)
-        if new or thin or up:
+        if new or thin or up or mag_added:
             self.set_pairs(max_pairs, pair_draw)
             # From the fine stage on the oriented fields keep per-row bins:
             # rebuild them for the new rows (stale bins read out of bounds).
             self._oriented_rebin(params)
         return info
+
+    def _attach_retested_magnified(self, dropped_mag, camera, mag_info=None):
+        """Route newly verified high-magnification cross-camera pairs into the
+        matched-scale attach pool instead of discarding them or reverting them
+        to mismatched full-resolution rows.
+        """
+        if mag_info is None:
+            _, mag_info, _ = self._eligible_mag_pairs(dropped_mag, camera=camera)
+        idx = self.image_id_map
+        existing = {(s, t) for s, t, _ in self._mag["pairs"]}
+        need_rebuild, added = False, 0
+        for p in dropped_mag:
+            if p not in mag_info:
+                continue
+            i, j = p
+            ri, mi = mag_info[p]
+            w_name, t_name = (i, j) if mi > 1.0 else (j, i)
+            wi, ti = idx[w_name], idx[t_name]
+            im_t = self.images[t_name].get("image")
+            if im_t is not None:
+                h, ww = im_t.shape[-2:]
+            else:
+                h, ww = (int(x) for x in self.images_hw.params[ti].tolist())
+            k_req = max(1, int(round(math.log2(max(float(ri), 1.0)))))
+            k_eff = self._safe_pyramid_level(h, ww, ri)
+            self._mag["tele"][ti] = True
+            if (wi, ti) not in existing:
+                self._mag["pairs"].append((wi, ti, k_req))
+                self._mag["kept"].append(False)
+                if getattr(self, "_lvl_pair_k", None) is not None:
+                    self._lvl_pair_k.append(k_eff)
+                existing.add((wi, ti))
+                added += 1
+                if k_eff > 0 and (ti, k_eff) not in getattr(self, "_lvl_slot", {}):
+                    need_rebuild = True
+            if (ti, wi) not in existing:
+                self._mag["pairs"].append((ti, wi, 0))
+                self._mag["kept"].append(False)
+                if getattr(self, "_lvl_pair_k", None) is not None:
+                    self._lvl_pair_k.append(0)
+                existing.add((ti, wi))
+                added += 1
+        if need_rebuild and getattr(self, "_attached", False):
+            self._build_level_dts()
+            self._on_cache = None
+            self._drop_graphs()
+            if (
+                getattr(self, "_on", None) is not None
+                and getattr(self, "_on_cfg", None) is not None
+            ):
+                fields, normals = self._build_oriented_fields(self._on_cfg)
+                self._on["fields"] = fields
+                self._on["normals"] = normals
+        if added:
+            lens = self._lens_groups().tolist()
+            cam_idx = self.intrinsics.image_to_tensor_idx
+            cam_of = {n: self.images[n]["cam_id"] for n in self.images}
+            lenses = sorted(
+                {
+                    lens[cam_idx[cam_of[n]]]
+                    for n in self.images
+                    if bool(self._mag["tele"][idx[n]])
+                }
+            )
+            self._mag["lenses"] = lenses
+            self.magnified_info = {
+                "magnified_lenses": lenses,
+                "magnified_images": int(self._mag["tele"].sum()),
+                "attach_pairs": len(self._mag["pairs"]),
+                "attach_pairs_dropped": len(self._mag["pairs"])
+                - sum(self._mag["kept"]),
+            }
+        return added
 
     def _retest_candidates(self, before, cfg):
         """The re-test's pairs: the missing pairs (not in ``before``) of the
@@ -3294,10 +4386,13 @@ class EPOLM(EPO):
         }
 
     def _reextract_fine_edges(self, detector_params):
-        """Keep optional fine greyscale only for disk-backed CUDA solves."""
+        """Keep optional fine greyscale only for disk-backed or hybrid CUDA solves."""
         cache = None
         if (
-            getattr(self, "image_path_list", None) is not None
+            (
+                getattr(self, "image_path_list", None) is not None
+                or getattr(self, "_fine_loader", None) is not None
+            )
             and torch.device(self.device).type == "cuda"
             and (
                 getattr(self, "_on_cfg", None) is not None
@@ -3315,6 +4410,7 @@ class EPOLM(EPO):
         """Reload the fine inputs, rebuild all edge tensors and park the inputs."""
         # The oriented fields are rebuilt on the fine edges.
         self._on, self._on_cache = None, None
+        self._on_primed, self._on_primed_key = False, None
         self._site = None  # the tangent maps too (_tangent_setup)
         self._ph_ctx = None  # and the photometric profiles built on them
         self._fine_grey = None
@@ -3331,11 +4427,29 @@ class EPOLM(EPO):
                 ref = (ref + 0.5) * ratio.double() - 0.5
                 self._pp_prior = (ref, weight, axes)
         self._reextract_fine_edges(detector_params)
-        if getattr(self, "_lvl_dt", None) is not None:
-            self._build_level_dts()  # the attach rows' fields, on the new edges
-            # Their sizes (and, after a fine_size reload, every row's target
-            # size) follow the re-extracted images.
-            self._level_row_attrs(self._rows)
+        if (
+            getattr(self, "_lvl_dt", None) is not None
+            or getattr(self, "_attached", False)
+            or (
+                getattr(self, "_keep_rows", False)
+                and getattr(self, "_mag", None) is not None
+            )
+        ):
+            if getattr(self, "_keep_rows", False) and "row_tag" in self._rows:
+                self._build_level_dts()  # the attach rows' fields, on the new edges
+                # Their sizes (and, after a fine_size reload, every row's target
+                # size) follow the re-extracted images.
+                self._level_row_attrs(self._rows)
+            else:
+                # Clear stale level DTs from an earlier attached call so a
+                # subsequent fine_size reload never leaves mismatched canvases.
+                self._lvl_dt = None
+                self._lvl_hw = None
+                self._lvl_slot = {}
+                self._lvl_src = []
+                self._lvl_pair_k = None
+                self._attached = False
+                self._geo_cache = None
         self._park_inputs()
         return params
 
@@ -3411,124 +4525,600 @@ class EPOLM(EPO):
         self._fprefetch = None
         if imgs is None:
             imgs = _feature_images(self, self._feature_max_edge(cfg))
-        maps, hw = dense_feature_maps(
-            imgs, channels=int(cfg["channels"]), device=self.device
-        )
-        del imgs
-        hw_w = self.images_hw.params.to(maps.device).double()
-        scale = (hw[:, [1, 0]].double() / hw_w[:, [1, 0]]).to(self.dtype)
-        xy = self.edges_padded.params
-        idx = torch.arange(maps.shape[0], device=maps.device)
-        ref = sample_bicubic(
-            maps, idx, (xy[..., 0] + 0.5) * scale[:, 0:1] - 0.5,
-            (xy[..., 1] + 0.5) * scale[:, 1:2] - 0.5, grad=False,
-        )  # fmt: skip
-        self._fstage = {
-            "maps": maps, "mask": self.pad_masks.params, "src": normalized(ref),
-            "scale": scale, "pad": torch.zeros_like(self.pad_masks.params),
-        }  # fmt: skip
-        saved = (self.lm_backend, self.lm_compiled, self._rows["groups"])
+        qs = _normalize_scale_q(cfg["scale_q"])
+        raw_coarse = cfg.get("coarse_pass0", None)
+        if raw_coarse in (None, False):
+            coarse_scale = None
+        else:
+            if isinstance(raw_coarse, bool):
+                raise ValueError(
+                    "feature_stage['coarse_pass0'] must be None, False, or a "
+                    f"float in (0, 1), got {raw_coarse!r}"
+                )
+            coarse_scale = float(raw_coarse)
+            if not (math.isfinite(coarse_scale) and 0.0 < coarse_scale < 1.0):
+                raise ValueError(
+                    "feature_stage['coarse_pass0'] must be in (0, 1), got "
+                    f"{coarse_scale!r}"
+                )
+        pair_cfg = _parse_pair_cutoff(cfg.get("pair_cutoff", None))
+        corners_cfg = parse_feature_corners(cfg.get("corners", None))
+        c_gamma = cfg.get("compact_gamma", 1.25)
+        if c_gamma not in (None, False):
+            c_gamma = float(c_gamma)
+            if not (math.isfinite(c_gamma) and c_gamma > 0.0):
+                raise ValueError(
+                    "feature_stage['compact_gamma'] must be None, False, or a "
+                    f"positive finite float, got {c_gamma!r}"
+                )
+        else:
+            c_gamma = None
+        pca_center = bool(cfg.get("pca_center", False))
+        pca_whiten = float(cfg.get("pca_whiten", 0.0))
         rows = self._rows
+        n_base = int(self.num_images)
+        need_lvl_feat = (
+            bool(imgs)
+            and "dt_idx" in rows
+            and bool(getattr(self, "_lvl_slot", None))
+            and bool((rows["dt_idx"] >= n_base).any())
+        )
+        full_slot_map = None
+        if need_lvl_feat:
+            # Build matched-scale feature maps for active level-DT targets
+            # using the shared PCA projection fitted strictly on imgs[:N],
+            # writing base and level maps into one preallocated canvas (no
+            # torch.cat copy) and replicate-padding level maps to avoid
+            # Catmull-Rom zero-pad border spikes.
+            slot_to_tk = {s: tk for tk, s in self._lvl_slot.items()}
+            lvl_ids = rows["dt_idx"][rows["dt_idx"] >= n_base] - n_base
+            uniq_s, cnt_s = lvl_ids.unique(return_counts=True)
+            cand_slots = [
+                (int(c), int(s))
+                for s, c in zip(uniq_s.tolist(), cnt_s.tolist(), strict=True)
+                if int(s) in slot_to_tk
+            ]
+            # Deterministic priority: most-referenced level targets first.
+            cand_slots.sort(key=lambda x: (-x[0], x[1]))
+            Hc = max(int(im.shape[-2]) for im in imgs)
+            Wc = max(int(im.shape[-1]) for im in imgs)
+            C = int(cfg["channels"])
+            slot_bytes = Hc * Wc * C * 2  # float16
+            base_bytes = n_base * slot_bytes
+            max_extra = len(cand_slots)
+            if torch.device(self.device).type == "cuda" and slot_bytes > 0:
+                total_bytes = torch.cuda.get_device_properties(self.device).total_memory
+                extra_budget = min(int(0.15 * total_bytes), int(0.35 * base_bytes))
+                max_extra = min(max_extra, extra_budget // slot_bytes)
+            pooled_imgs, valid_slots = [], []
+            for _, s_id in cand_slots:
+                if len(valid_slots) >= max_extra:
+                    break
+                t_idx, k_lvl = slot_to_tk[s_id]
+                im = imgs[t_idx]
+                h_im, w_im = int(im.shape[-2]), int(im.shape[-1])
+                if min(h_im, w_im) // (1 << k_lvl) < 8:
+                    continue
+                im_f = im.float()[None]
+                if im.dtype == torch.uint8:
+                    im_f = im_f / 255.0
+                for _ in range(k_lvl):
+                    im_f = F.avg_pool2d(im_f, 2)
+                pooled_imgs.append(im_f[0])
+                valid_slots.append(s_id)
+            U_cast, proj_bias = fit_feature_projection(
+                imgs,
+                channels=C,
+                device=self.device,
+                pca_center=pca_center,
+                pca_whiten=pca_whiten,
+            )
+            full_maps = torch.zeros(
+                n_base + len(pooled_imgs),
+                Hc,
+                Wc,
+                C,
+                dtype=torch.float16,
+                device=self.device,
+            )
+            _, hw = project_feature_images(
+                imgs,
+                U_cast,
+                proj_bias=proj_bias,
+                device=self.device,
+                out=full_maps[:n_base],
+            )
+            if pooled_imgs:
+                project_feature_images(
+                    pooled_imgs,
+                    U_cast,
+                    proj_bias=proj_bias,
+                    device=self.device,
+                    replicate_pad=True,
+                    out=full_maps[n_base:],
+                )
+                n_total_slots = n_base + len(self._lvl_slot)
+                full_slot_map = torch.full(
+                    (n_total_slots,), -1, device=self.device, dtype=torch.int32
+                )
+                full_slot_map[:n_base] = torch.arange(
+                    n_base, device=self.device, dtype=torch.int32
+                )
+                for pos, s_id in enumerate(valid_slots):
+                    full_slot_map[n_base + s_id] = n_base + pos
+            del pooled_imgs, U_cast, proj_bias
+        else:
+            full_maps, hw = dense_feature_maps(
+                imgs,
+                channels=int(cfg["channels"]),
+                device=self.device,
+                pca_center=pca_center,
+                pca_whiten=pca_whiten,
+            )
+        del imgs
+        hw_w = self.images_hw.params.to(full_maps.device).double()
+        scale = (hw[:, [1, 0]].double() / hw_w[:, [1, 0]]).to(self.dtype)
+        saved = (self.lm_backend, self.lm_compiled, rows["groups"])
+        prev_hold_intr = getattr(self, "_hold_intr", False)
+        prior = (getattr(self, "_prior_on", False), self._prior_ref, self._prior_sigma)
         # Pose and depth together: a pose-only phase slides along the flat
         # directions of the feature cost (ETH3D: 3 scenes down by 2-4 AUC@1).
         o = dict(opts, schedule="joint")
-        if not self._triton_rows():
-            self.lm_backend, self.lm_compiled = "torch", False
-            # The landmark groups at chunk_rows too: a 512-row group's feature
-            # Jacobians alone take ~3 GB on the torch chain.
-            rows["groups"] = landmark_groups(
-                rows["starts"], rows["free_depth"], int(cfg["chunk_rows"])
-            )
-            o["chunk_rows"] = int(cfg["chunk_rows"])
-        # cfg["intrinsics"] False: the cameras keep the edge stages' calibration.
-        self._hold_intr = not cfg.get("intrinsics", True)
-        self._fstage["s_max"] = float(cfg["s_max"])
-        qs = cfg["scale_q"]
-        qs = [qs] if isinstance(qs, int | float) else list(qs)
         keep = cfg.get("keep")
         lim = cfg.get("limit")
-        self._fstage["rule_q"] = None if lim is None else float(lim["q"])
-        self._feature_cutoff(params, clamp, o, cfg, qs[0], keep)
-        # cfg["limit"]: features that already agree at the edge solution (a
-        # low residual quantile) have little to correct; the stage then
-        # moves the cameras only against the camera prior toward its start.
-        prior = (getattr(self, "_prior_on", False), self._prior_ref, self._prior_sigma)
-        rule = self._fstage.get("rule")
-        limited = lim is not None and rule < float(lim["below"])
-        if limited:
-            self._prior_ref = self._prior_reference(params)
-            self._prior_sigma = float(lim["sigma_px"])
-            self._prior_on = True
-        self._sync()
-        t_feat = time.perf_counter() - t0
-        step0, auc_time = step, 0.0
         if cfg.get("max_iters"):  # None: the stage's own convergence test only
             iters = min(iters, int(cfg["max_iters"]))
+        probe_by_pass = []
+        coarse_maps = None
+        corner_restore = None
+        rule = None
+        limited = False
+        maps_ch = int(full_maps.shape[-1])
+        maps_hw = tuple(full_maps.shape[1:3])
+        t_feat = 0.0
+        step0, auc_time = step, 0.0
         try:
-            for k, q in enumerate(qs):
-                if k:  # the next pass, cut at its own start
-                    self._feature_cutoff(params, clamp, o, cfg, q, None)
-                    self._drop_graphs()  # captured with the previous cutoff
+            # Corner swap and source reference sampling operate strictly on the
+            # N original base images (maps[:N]).
+            base_view = full_maps[:n_base]
+            params, corner_restore = swap_feature_corners(
+                self, params, base_view, hw, scale, corners_cfg
+            )
+            xy = self.edges_padded.params
+            idx = torch.arange(n_base, device=full_maps.device)
+            ref = sample_bicubic(
+                base_view, idx, (xy[..., 0] + 0.5) * scale[:, 0:1] - 0.5,
+                (xy[..., 1] + 0.5) * scale[:, 1:2] - 0.5, grad=False,
+            )  # fmt: skip
+            full_scale, full_src = scale, normalized(ref)
+            del ref
+            levels = [1.0] * len(qs)
+            if coarse_scale is not None and len(qs) >= 2:
+                hw_l = hw.to(device=full_maps.device, dtype=torch.int64)
+                hw_c_est = (hw_l.float() * coarse_scale).floor().long().clamp(min=1)
+                hw_c_est = torch.minimum(hw_c_est, hw_l.clamp(min=1))
+                if not torch.equal(hw_c_est, hw_l):
+                    coarse_bytes = (
+                        n_base
+                        * int(hw_c_est[:, 0].max().item())
+                        * int(hw_c_est[:, 1].max().item())
+                        * int(full_maps.shape[-1])
+                        * full_maps.element_size()
+                    )
+                    allow_coarse = True
+                    if full_maps.is_cuda:
+                        total_bytes = torch.cuda.get_device_properties(
+                            self.device
+                        ).total_memory
+                        if coarse_bytes * 8 > total_bytes:
+                            allow_coarse = False
+                            logger.info(
+                                "feature stage: skipping coarse_pass0=%.2f "
+                                "(%.2f GiB exceeds deterministic 1/8 VRAM budget)",
+                                coarse_scale,
+                                coarse_bytes / 2**30,
+                            )
+                    if allow_coarse:
+                        levels[0] = coarse_scale
+            self._fstage = {
+                "maps": full_maps,
+                "mask": self.pad_masks.params,
+                "src": full_src,
+                "scale": full_scale,
+                "pad": torch.zeros_like(self.pad_masks.params),
+                "s_max": float(cfg["s_max"]),
+                "rule_q": None if lim is None else float(lim["q"]),
+                "probe_stats_by_pass": probe_by_pass,
+            }
+            if full_slot_map is not None:
+                self._fstage["slot_map"] = full_slot_map
+            if not self._triton_rows():
+                self.lm_backend, self.lm_compiled = "torch", False
+                # The landmark groups at chunk_rows too: a 512-row group's feature
+                # Jacobians alone take ~3 GB on the torch chain.
+                rows["groups"] = landmark_groups(
+                    rows["starts"], rows["free_depth"], int(cfg["chunk_rows"])
+                )
+                o["chunk_rows"] = int(cfg["chunk_rows"])
+            # cfg["intrinsics"] False: the cameras keep the edge stages' calibration.
+            self._hold_intr = not cfg.get("intrinsics", True)
+            self._fstage["cutoff_buf"] = torch.empty(
+                rows["src"].shape[0], device=self.device, dtype=torch.float32
+            )
+            if self._hold_intr and self._triton_rows() and self.dtype == torch.float32:
+                ray_x, ray_y, ray_v = precompute_source_rays(
+                    params,
+                    self._geo(),
+                    self.images_cams_ids[:, 1],
+                    mask=self._fstage["mask"],
+                )
+                self._fstage["ray_x"] = ray_x
+                self._fstage["ray_y"] = ray_y
+                self._fstage["ray_valid"] = ray_v
+                # Persistent SoA (5, M, P) probe-to-Jacobian handoff buffer (M2),
+                # enabled deterministically from config, problem size, and static
+                # device memory (never transient free VRAM) so runs are reproducible.
+                ho_mode = cfg.get("handoff", "fp16")
+                if ho_mode not in (False, None, "fp16", "fp32"):
+                    raise ValueError(
+                        "feature_stage['handoff'] must be False, None, 'fp16', or "
+                        f"'fp32', got {ho_mode!r}"
+                    )
+                if ho_mode:
+                    ho_dtype = torch.float32 if ho_mode == "fp32" else torch.float16
+                    M_rows, P_edges = rows["src"].shape[0], xy.shape[1]
+                    buf_bytes = 5 * M_rows * P_edges * ho_dtype.itemsize
+                    cap_bytes = int((2.5 if ho_mode == "fp32" else 1.25) * 2**30)
+                    total_bytes = torch.cuda.get_device_properties(
+                        self.device
+                    ).total_memory
+                    if buf_bytes <= cap_bytes and buf_bytes * 12 <= total_bytes:
+                        self._fstage["handoff"] = {
+                            "buf": torch.zeros(
+                                (5, M_rows, P_edges),
+                                device=self.device,
+                                dtype=ho_dtype,
+                            ),
+                            "mode": ho_mode,
+                            "next_gen": 1,
+                            "buf_gen": -1,
+                            "acc_gen": -1,
+                            "pass_id": 0,
+                            "buf_pass": -1,
+                        }
+            cur_level = 1.0
+            for k, (q, lvl) in enumerate(zip(qs, levels, strict=True)):
+                level_changed = lvl != cur_level
+                if level_changed:
+                    self._drop_graphs()
+                    self._fstage["list"] = None
+                    if lvl < 1.0:
+                        coarse_maps, hw_c = downsample_feature_maps(
+                            base_view, hw, factor=lvl
+                        )
+                        sc_c = (hw_c[:, [1, 0]].double() / hw_w[:, [1, 0]]).to(
+                            self.dtype
+                        )
+                        ref_c = sample_bicubic(
+                            coarse_maps,
+                            idx,
+                            (xy[..., 0] + 0.5) * sc_c[:, 0:1] - 0.5,
+                            (xy[..., 1] + 0.5) * sc_c[:, 1:2] - 0.5,
+                            grad=False,
+                        )
+                        self._fstage["maps"] = coarse_maps
+                        self._fstage["scale"] = sc_c
+                        self._fstage["src"] = normalized(ref_c)
+                        self._fstage.pop("slot_map", None)
+                        del ref_c
+                    else:
+                        self._fstage["maps"] = full_maps
+                        self._fstage["scale"] = full_scale
+                        self._fstage["src"] = full_src
+                        if full_slot_map is not None:
+                            self._fstage["slot_map"] = full_slot_map
+                        coarse_maps = None
+                        if full_maps.is_cuda:
+                            torch.cuda.empty_cache()
+                    cur_level = lvl
+                pass_keep = (
+                    keep if (k == 0 or (keep is not None and level_changed)) else None
+                )
+                pass_gamma = c_gamma if (k > 0 and keep is None) else None
+                use_pair_cut = pair_cfg is not None and (
+                    not pair_cfg["final_global"] or k < len(qs) - 1
+                )
+                self._feature_cutoff(
+                    params,
+                    clamp,
+                    o,
+                    cfg,
+                    q,
+                    pass_keep,
+                    compact_gamma=pass_gamma,
+                    pair_cutoff=pair_cfg if use_pair_cut else None,
+                )
+                if k == 0:
+                    # cfg["limit"]: features that already agree at the edge
+                    # solution (a low residual quantile) have little to correct;
+                    # the stage then moves the cameras only against the camera
+                    # prior toward its start.
+                    rule = self._fstage.get("rule")
+                    limited = (
+                        lim is not None
+                        and rule is not None
+                        and rule < float(lim["below"])
+                    )
+                    if limited:
+                        self._prior_ref = self._prior_reference(params)
+                        self._prior_sigma = float(lim["sigma_px"])
+                        self._prior_on = True
+                    self._sync()
+                    t_feat = time.perf_counter() - t0
+                pstats = {
+                    "N_initial": 0,
+                    "N_expand": 0,
+                    "N_paused": 0,
+                    "N_shrink": 0,
+                    "N_discard": 0,
+                    "N_resolve": 0,
+                    "N_accepted": 0,
+                    "N_rejected": 0,
+                    "N_handoff_hit": 0,
+                    "N_handoff_miss": 0,
+                }
+                probe_by_pass.append(pstats)
+                self._fstage["_cur_probe_stats"] = pstats
+                self._fstage["_exp_fails"] = 0
                 params, step, at = self._run_stage(
                     params, clamp, stage, step, iters, auc, **o
                 )
                 auc_time += at
         finally:
-            self.lm_backend, self.lm_compiled, rows["groups"] = saved
-            self._hold_intr = False
-            self._prior_on, self._prior_ref, self._prior_sigma = prior
-            self._fstage_scale = self._fstage["cutoff"]
-            self._fstage = None
-            self._drop_graphs()  # captured over the maps' addresses
+            try:
+                params = restore_feature_corners(self, params, corner_restore)
+            finally:
+                self.lm_backend, self.lm_compiled, rows["groups"] = saved
+                self._hold_intr = prev_hold_intr
+                self._prior_on, self._prior_ref, self._prior_sigma = prior
+                fs = getattr(self, "_fstage", None)
+                self._fstage_scale = None if fs is None else fs.get("cutoff")
+                ho_used = None if fs is None else fs.get("handoff")
+                ho_mode_used = None if ho_used is None else ho_used.get("mode")
+                self._fstage = None
+                coarse_maps = None
+                full_maps = None
+                self._drop_graphs()  # captured over the maps' addresses
         self._sync()
         info = self.last_stage_info
         info["feature_extract_time"] = t_feat
         info["feature_iterations"] = step - step0
         info["feature_time"] = time.perf_counter() - t0 - auc_time
         info["feature_scale"] = self._fstage_scale
+        info["feature_handoff"] = ho_mode_used
+        info["feature_corners_swapped"] = (
+            0.0 if corner_restore is None else float(corner_restore["frac"])
+        )
+        info["probe_stats_by_pass"] = probe_by_pass
+        info["probe_stats"] = (
+            {k: sum(p[k] for p in probe_by_pass) for k in probe_by_pass[0]}
+            if probe_by_pass
+            else {}
+        )
         if lim is not None:
             info["feature_rule"], info["feature_limited"] = rule, limited
         logger.info(
             "feature stage: %d channels, maps %s, extraction %.2f s, %d passes, "
             "%d iterations",
-            maps.shape[-1], tuple(maps.shape[1:3]), t_feat, len(qs), step - step0,
+            maps_ch, maps_hw, t_feat, len(qs), step - step0,
         )  # fmt: skip
         return params, step, auc_time
 
-    def _feature_cutoff(self, params, clamp, o, cfg, quantile, keep):
+    def _feature_cutoff(
+        self,
+        params,
+        clamp,
+        o,
+        cfg,
+        quantile,
+        keep,
+        compact_gamma=None,
+        pair_cutoff=None,
+    ):
         """The feature stage's Tukey cutoff from the current state: that
-        ``quantile`` of the valid edges' residual norms (one cost pass, no
-        GT; the torch chain, which records them). With ``keep`` set, also
-        each pair's edge list (built at the stage's start only).
+        ``quantile`` of the valid edges' residual norms (fused Triton value-only
+        pass when eligible, else one torch cost pass). With ``pair_cutoff``
+        set, shrinks each row's quantile toward the global cutoff via empirical
+        Bayes (clamped to ``[gmin, gmax] * c_glob``) and writes the per-row
+        cutoffs into ``cutoff_buf``. With ``keep`` or ``compact_gamma`` set,
+        also builds compact per-row edge lists from the full valid population.
         """
         rows = self._rows
-        self._fstage["cutoff"], self._fstage["record"] = 1.0, []
-        if keep is not None:
-            self._fstage["record_full"] = []
-        compiled, self.lm_compiled = self.lm_compiled, False  # one pass: no compile
-        self._evaluate(params, False, clamp, o["huber_delta"], int(cfg["chunk_rows"]))
-        self.lm_compiled = compiled
-        n = torch.cat(self._fstage.pop("record")).float()
-        if n.numel() > 1 << 24:  # torch.quantile's input limit
-            n = n[torch.randperm(n.numel(), device=n.device)[: 1 << 24]]
-        self._fstage["cutoff"] = float(torch.quantile(n, float(quantile)))
-        if self._fstage.get("rule_q") is not None and "rule" not in self._fstage:
-            self._fstage["rule"] = float(torch.quantile(n, self._fstage["rule_q"]))
-        full = self._fstage.pop("record_full", None)
-        if full:
-            # cfg["keep"]: each row walks a list of its edges, those valid at
-            # the start with a norm in the best keep fraction; the others
-            # count as past the cutoff (94-98 % of the stage's final Tukey
-            # weight is in the best half at the start).
-            nf, vf = (torch.cat(x) for x in zip(*full, strict=False))
-            del full
-            assert nf.shape[0] == rows["src"].shape[0], (nf.shape, rows["src"].shape)
-            q = nf[vf]
-            if q.numel() > 1 << 24:
-                q = q[torch.randperm(q.numel(), device=q.device)[: 1 << 24]]
-            listed = vf & (nf <= torch.quantile(q.float(), float(keep)))
-            self._fstage["list"] = edge_lists(listed, vf, rows)
-            del nf, vf, q, listed
+        cbuf = self._fstage.get("cutoff_buf")
+        ho = self._fstage.get("handoff")
+        prev_ho = None if ho is None else (ho["pass_id"], ho["buf_gen"], ho["acc_gen"])
+        if ho is not None:
+            ho["pass_id"] += 1
+            ho["buf_gen"] = -1
+            ho["acc_gen"] = -1
+        # Clear any active edge list before measuring norms so Pass 2/3 cutoffs
+        # are always computed over the full valid-edge population (M3).
+        prev_list = self._fstage.get("list")
+        has_prev_cutoff = "cutoff" in self._fstage
+        prev_cutoff = self._fstage.get("cutoff")
+        has_prev_rule = "rule" in self._fstage
+        prev_rule = self._fstage.get("rule")
+        prev_cbuf = cbuf.clone() if cbuf is not None else None
+        self._fstage["list"] = None
+        need_list = (keep is not None) or (compact_gamma is not None)
+        need_row_stats = pair_cutoff is not None
+        need_full = need_list or need_row_stats
+        res = None
+        ok = False
+        try:
+            if self._triton_rows() and self.dtype == torch.float32:
+                res = lm_feat_norms(
+                    params,
+                    self._geo(),
+                    rows,
+                    min_depth=self.sampled_depth.min_depth,
+                    chunk_rows=2048,
+                    return_full=need_full,
+                )
+            if res is not None:
+                n, full = res
+                del res
+                n = n.float()
+            else:
+                self._fstage["cutoff"] = 1.0
+                if cbuf is not None:
+                    cbuf.fill_(1.0)
+                self._fstage["record"] = []
+                if need_full:
+                    self._fstage["record_full"] = []
+                compiled, self.lm_compiled = (
+                    self.lm_compiled,
+                    False,
+                )  # one pass: no compile
+                try:
+                    self._evaluate(
+                        params, False, clamp, o["huber_delta"], int(cfg["chunk_rows"])
+                    )
+                finally:
+                    self.lm_compiled = compiled
+                n = torch.cat(self._fstage.pop("record")).float()
+                full = self._fstage.pop("record_full", None)
+            set_rule = (
+                self._fstage.get("rule_q") is not None and "rule" not in self._fstage
+            )
+            n_fin = n[torch.isfinite(n)]
+            r_val = None
+            if set_rule:
+                c_val, r_val = _exact_quantile(
+                    n_fin, (float(quantile), float(self._fstage["rule_q"]))
+                )
+            else:
+                c_val = float(_exact_quantile(n_fin, float(quantile)))
+            c_vec = None
+            if (
+                need_row_stats
+                and full
+                and cbuf is not None
+                and math.isfinite(c_val)
+                and c_val > 0.0
+            ):
+                q_row, cnt_row = _row_quantiles(full, float(quantile))
+                assert q_row.shape[0] == rows["src"].shape[0], (
+                    q_row.shape,
+                    rows["src"].shape,
+                )
+                n0 = float(pair_cutoff["n0"])
+                alpha = float(pair_cutoff["alpha"])
+                gmin = float(pair_cutoff["gmin"])
+                gmax = float(pair_cutoff["gmax"])
+                cnt_f = cnt_row.float()
+                wt = (
+                    cnt_f / (cnt_f + n0)
+                    if n0 > 0.0
+                    else (cnt_row > 0).to(torch.float32)
+                )
+                q_clamped = torch.where(
+                    torch.isfinite(q_row) & (cnt_row > 0),
+                    q_row.clamp(gmin * c_val, gmax * c_val),
+                    torch.full_like(q_row, c_val),
+                )
+                c_vec = ((1.0 - alpha * wt) * c_val + (alpha * wt) * q_clamped).clamp(
+                    min=1e-6
+                )
+            new_list = None
+            if need_list and full:
+                # Build compact per-row edge lists from chunked (norms, valid)
+                # without concatenating the full float32 norms tensor.
+                thresh_vec = None
+                if keep is not None:
+                    thresh = float(_exact_quantile(n_fin, float(keep)))
+                elif c_vec is not None:
+                    thresh_vec = float(compact_gamma) * c_vec
+                    thresh = None
+                else:
+                    thresh = float(compact_gamma) * c_val
+                listed_parts = []
+                n_off_parts = []
+                off_r = 0
+                for nf_c, vf_c in full:
+                    mc = nf_c.shape[0]
+                    fin_c = vf_c & torch.isfinite(nf_c)
+                    if thresh_vec is not None:
+                        lc = fin_c & (nf_c <= thresh_vec[off_r : off_r + mc, None])
+                    else:
+                        lc = fin_c & (nf_c <= thresh)
+                    listed_parts.append(lc)
+                    n_off_parts.append((vf_c & ~lc).sum(1, dtype=torch.int32))
+                    off_r += mc
+                del full
+                listed = (
+                    torch.cat(listed_parts, dim=0)
+                    if len(listed_parts) > 1
+                    else listed_parts[0]
+                )
+                n_off = (
+                    torch.cat(n_off_parts, dim=0)
+                    if len(n_off_parts) > 1
+                    else n_off_parts[0]
+                )
+                del listed_parts, n_off_parts
+                assert listed.shape[0] == rows["src"].shape[0], (
+                    listed.shape,
+                    rows["src"].shape,
+                )
+                csr_only = bool(
+                    getattr(self, "_hold_intr", False)
+                    and self._triton_rows()
+                    and self.dtype == torch.float32
+                )
+                new_list = edge_lists(
+                    listed, None, rows, csr_only=csr_only, n_off=n_off
+                )
+                del listed, n_off
+            else:
+                full = None
+            self._fstage["cutoff"] = c_val
+            if set_rule:
+                self._fstage["rule"] = r_val
+            if cbuf is not None:
+                if c_vec is not None:
+                    cbuf.copy_(c_vec)
+                else:
+                    cbuf.fill_(c_val)
+            if new_list is not None:
+                self._fstage["list"] = new_list
+                self._fstage["list_generation"] = (
+                    self._fstage.get("list_generation", 0) + 1
+                )
+            elif need_list:
+                # Empty valid population cleared self._fstage["list"] = None above.
+                self._fstage["list_generation"] = (
+                    self._fstage.get("list_generation", 0) + 1
+                )
+            ok = True
+        finally:
+            self._fstage.pop("record", None)
+            self._fstage.pop("record_full", None)
+            if not ok:
+                if has_prev_cutoff:
+                    self._fstage["cutoff"] = prev_cutoff
+                else:
+                    self._fstage.pop("cutoff", None)
+                if has_prev_rule:
+                    self._fstage["rule"] = prev_rule
+                else:
+                    self._fstage.pop("rule", None)
+                if prev_cbuf is not None:
+                    cbuf.copy_(prev_cbuf)
+                if prev_ho is not None:
+                    ho["pass_id"], ho["buf_gen"], ho["acc_gen"] = prev_ho
+            if (not ok or not need_list) and prev_list is not None:
+                self._fstage["list"] = prev_list
 
     def _feature_max_edge(self, cfg):
         """Longest side of the feature maps: ``cfg["max_edge"]``, lowered
@@ -3567,7 +5157,7 @@ class EPOLM(EPO):
         self.completed_iterations = 0
         try:
             with torch.enable_grad():  # forward() itself runs under no_grad
-                EPO.forward(self, early_stop="pose")
+                EPO.forward(self, early_stop="pose", compute_mre=False)
         finally:
             self._drop_warm_start_graphs()
         # Bake: read the MLP-refined poses (t_offset included), then switch
@@ -3601,23 +5191,50 @@ class EPOLM(EPO):
         """
         self._sync()
         t0 = time.perf_counter()
-        if (self.lm_backend == "torch" and self.lm_compiled) or not self._lm_warm:
-            kw = {"clamp_max": clamp_max, "huber_delta": huber_delta}
-            kw["chunk_rows"] = chunk_rows
+        pkey = self._triton_prime_key(params)
+        kw = {
+            "clamp_max": clamp_max,
+            "huber_delta": huber_delta,
+            "chunk_rows": chunk_rows,
+        }
+        if (self.lm_backend == "torch" and self.lm_compiled) or (
+            not self._lm_warm and (pkey is None or pkey not in _TRITON_PRIMED)
+        ):
             self._evaluate(params, True, landmarks=self._depth_free, **kw)
             self._evaluate(params, False, **kw)
             if self.depth_mode == "pixel" and self._depth_free:
                 self._evaluate(params, True, landmarks=False, **kw)  # pose phase
-            self._lm_warm = True
+                if self._triton_rows():
+                    self._evaluate(params, True, landmarks=True, depth_only=True, **kw)
+                    if (
+                        getattr(self, "_cam_scale", False)
+                        and getattr(self, "_fstage", None) is None
+                        and getattr(self, "_img_lens", None) is not None
+                    ):
+                        self._evaluate(
+                            params, True, landmarks=False, scale_only=True, **kw
+                        )
+            if pkey is not None:
+                _TRITON_PRIMED.add(pkey)
+        self._lm_warm = True
         if getattr(self, "_tangent_cfg", None) is not None:
             # The map front end's lazy kernel / library initialisation (first
             # blur, Sobel, gathers of a process, at this image size) would
             # otherwise land in the timed stage that builds the maps.
             canny = self.edge_extractor.canny
-            n0 = min(self.image_id_map, key=self.image_id_map.get)
-            im = read_front_end_image(self, n0)[None]
-            em = self.images[n0]["edges_map"].to(self.device)[None] > 0
-            edge_normals(im, em, canny.sigma[0], canny.kernel_size[0])
+            tkey = (
+                self.edges_padded.params.device.index,
+                float(canny.sigma[0]),
+                int(canny.kernel_size[0]),
+                self.images_size,
+            )
+            if not self._triton_rows() or tkey not in _TANGENT_NORMALS_PRIMED:
+                n0 = min(self.image_id_map, key=self.image_id_map.get)
+                im = read_front_end_image(self, n0)[None]
+                em = self.images[n0]["edges_map"].to(self.device)[None] > 0
+                edge_normals(im, em, canny.sigma[0], canny.kernel_size[0])
+                if self._triton_rows():
+                    _TANGENT_NORMALS_PRIMED.add(tkey)
         self._sync()
         self.timings["lm_compile"] = time.perf_counter() - t0
 
@@ -4055,7 +5672,10 @@ class EPOLM(EPO):
         # RETEST at the top_up_at points; mapping runs only.
         mapping = fixed_images is None and dropped_images is None
         regate, rg_at = _retest_plan(regate, top_up_at, mapping)
-        on_disk = getattr(self, "image_path_list", None) is not None
+        on_disk = (
+            getattr(self, "image_path_list", None) is not None
+            or getattr(self, "_fine_loader", None) is not None
+        )
         if fine_edges is not None and fine_size is not None and not on_disk:
             # Built in memory (from_ff): no images on disk to reload.
             logger.warning(
@@ -4066,15 +5686,6 @@ class EPOLM(EPO):
         self.set_depth_mode(depth)
         self._pair_args = (max_pairs, pair_draw)  # retest_pairs draws as this call
         self.set_pairs(max_pairs, pair_draw)
-        self._lens = self._lens_groups()
-        self._n_lens = int(self._lens.max()) + 1
-        self._cam_scale = (
-            camera_depth_scale and self._n_lens > 1 and depth == "pixel"
-            and self._depth_free and not bool(self.fixed_mask.any())
-        )  # fmt: skip
-        if self._cam_scale:
-            first = int(self.free_mask.nonzero()[0])
-            self._scale_gauge_cam = int(self._lens[self.images_cams_ids[first, 1]])
         # torch.compile's CUDA backend is Triton too, so it compiles only
         # where the kernels run: the CPU / Mac path must not need a compiler.
         self.lm_compiled = compiled and on_triton(self.edges_padded.params)
@@ -4085,10 +5696,22 @@ class EPOLM(EPO):
             raise ValueError("depth_field needs depth='pixel'")
         self._depth_field = depth_field
         # 1. Warm start: once per object, never with a fixed map (Adam would
-        #    move it).
+        #    move it). Snapshot the raw pre-GD state when magnified cross-scale
+        #    pairs exist so _run_coarse can compete the unperturbed basin.
         t_warm = 0.0
         fixed = bool(self.fixed_mask.any()) or self._fixed_poses
-        if warm_start and self._warm_pending and not fixed:
+        mag = getattr(self, "_mag", None)
+        self._raw_params_snap = None
+        if (
+            warm_start
+            and self._warm_pending
+            and not fixed
+            and getattr(self, "len_viewgraph", 0) > 0
+        ):
+            if mag is not None:
+                self._raw_params_snap = {
+                    k: v.clone() for k, v in self.lm_params.items()
+                }
             t_warm = self._gd_warm_start()
         else:
             # Pose construction can capture the MLP even on a fixed window.
@@ -4105,10 +5728,48 @@ class EPOLM(EPO):
         if "warm" in rg_at:
             self.regate_info["warm"] = self.retest_pairs(self.lm_params, regate)
             t_warm += self.regate_info["warm"]["secs"]  # timed as optimisation
+            mag = getattr(self, "_mag", None)
         self.timings["fine_edges"] = 0.0
         params = self.lm_params
+        if self.num_pairs == 0 and mag is None:
+            raise ValueError("the viewgraph has no pair: nothing to optimize")
+        # 1b. magnified_attach="rows": activate matched-scale cross-camera rows
+        #     before warm-up and coarse LM so separate camera groups stay
+        #     geometrically coupled through every stage. Target PP derivatives
+        #     are scaled by 2^-k in Torch and Triton, so no global PP freeze is
+        #     needed.
+        attach = (
+            mag is not None
+            and depth == "pixel"
+            and fixed_images is None
+            and dropped_images is None
+        )
+        if not attach and getattr(self, "_keep_rows", False):
+            self._keep_rows = False
+            self.set_pairs(max_pairs, pair_draw)
+        elif attach and not getattr(self, "_attached", False):
+            self._build_level_dts()
+            self._keep_rows = True
+            self._frozen_pp_cams = []
+            self._attached = True
+            self.set_pairs(max_pairs, pair_draw)
+        elif attach and not getattr(self, "_keep_rows", False):
+            self._keep_rows = True
+            self.set_pairs(max_pairs, pair_draw)
         if self.num_pairs == 0:
             raise ValueError("the viewgraph has no pair: nothing to optimize")
+        self._lens = self._lens_groups()
+        self._n_lens = int(self._lens.max()) + 1
+        self._cam_scale = (
+            camera_depth_scale and self._n_lens > 1 and depth == "pixel"
+            and self._depth_free and not bool(self.fixed_mask.any())
+        )  # fmt: skip
+        if self._cam_scale:
+            first = int(self.free_mask.nonzero()[0])
+            self._scale_gauge_cam = int(self._lens[self.images_cams_ids[first, 1]])
+            self._img_lens = self._lens[self.images_cams_ids[:, 1]]
+        else:
+            self._img_lens = None
         scalar = isinstance(clamp_max, int | float)
         clamps = (clamp_max,) if scalar else tuple(clamp_max)
         self._pp_prior = self._principal_point_prior(principal_point_sigma)
@@ -4116,6 +5777,7 @@ class EPOLM(EPO):
         self._on_cfg, self._on, self._on_cache, self._on_untimed = (
             oriented, None, None, 0.0,
         )  # fmt: skip
+        self._on_primed, self._on_primed_key = False, None
         self._tangent_cfg, self._site = self._check_tangent(tangent, fine_edges), None
         self._ph, self._pw, self._ph_ctx = None, None, None
         self._fine_grey_for_tangent = self._tangent_cfg is not None and (
@@ -4129,6 +5791,8 @@ class EPOLM(EPO):
                 photo_weight_form(self._ph_cfg["weight"])  # raises on a bad form
         self.rx_info = {}
         self._new_probe_graph()
+        if self._triton_rows():
+            self._lm_warm = False
         self._warm_up(params, clamps[0], huber_delta, chunk_rows)  # not timed
         t_start = time.perf_counter()
         auc_time = 0.0 if gt_path is None else self._track_auc(params, gt_path, opt, 0)
@@ -4151,7 +5815,10 @@ class EPOLM(EPO):
         #     only moves them to the device (lm_helpers.edges.InputPrefetch).
         self._prefetch = None
         if fine_edges is not None and fine_size is not None:
-            if getattr(self, "image_path_list", None) is not None:
+            fine_fn = getattr(self, "_fine_loader", None)
+            if fine_fn is not None:
+                self._prefetch = InputPrefetch(self, fine_size, fn=fine_fn)
+            elif getattr(self, "image_path_list", None) is not None:
                 self._prefetch = InputPrefetch(self, fine_size)
         # 2. Coarse stages from every start; the best start's state continues.
         params, step, dt = self._run_coarse(
@@ -4168,23 +5835,7 @@ class EPOLM(EPO):
         # see _compact_edges; with fine edges only the fine stage's check
         # is undone (the last stage's edges are re-extracted anyway)
         self._releasing = bool(release) and anneal > 0 and fine_edges is None
-        # 2b. magnified_attach="rows": the dropped tele cross pairs' level-k
-        #     map -> magnified rows join the pairs from the last stage on.
-        attach = (
-            self._mag is not None and depth == "pixel" and fixed_images is None
-            and dropped_images is None and lm_backend == "triton"
-        )  # fmt: skip
-        if attach and not getattr(self, "_attached", False):
-            # Only the dropped pairs' level-k map -> magnified rows, from
-            # the last stage on (no attach solve). Matched-scale rows:
-            # Dufournaud, Schmid, Horaud, CVPR 2000; the magnified camera's
-            # principal point stays fixed (Ruiz et al., ICPR 2002).
-            self._build_level_dts()
-            self._keep_rows = True
-            tele_cams = self.images_cams_ids[self._mag["tele"], 1].tolist()
-            self._frozen_pp_cams = sorted(set(tele_cams))
-            self._attached = True
-            self.set_pairs(max_pairs, pair_draw)  # the pairs' rows + the level rows
+        if getattr(self, "_attached", False) and self._mag is not None:
             self.last_stage_info.update(self.magnified_info)
         last = (clamps[-1], len(clamps) - 1, mutual_check)
         if iters > 0 and not (fine_edges is not None and fine_replaces_last):
@@ -4192,7 +5843,9 @@ class EPOLM(EPO):
             auc_time += dt
         self._on_cache = None  # free cached fields if _last_stage was skipped
         if "last" in rg_at:
-            self.regate_info["last"] = self.retest_pairs(params, regate, False)
+            self.regate_info["last"] = self.retest_pairs(
+                params, regate, bool(getattr(self, "_magnified_attach", None))
+            )
         # 4. The last stage once more on finer edges, with its own budget.
         untimed = 0.0  # its AUC tracking, re-extraction (loading) and warm-up
         clamp_last = clamps[-1]
@@ -4306,5 +5959,6 @@ class EPOLM(EPO):
         if gt_path is not None:
             self.to_colmap(opt, save_points=False, verbose=False)
             self.compute_auc(opt, gt_path, step)
-        self.compute_mre()
+        if getattr(self, "len_viewgraph", 0) > 0:
+            self.compute_mre()
         return self.loss_list[-1]

@@ -275,6 +275,8 @@ def reproject_2D_2D(
     border: int = 0,
     mode: str = "nearest",
     backend: str = "torch",
+    depth_indices: Tensor | None = None,
+    depth_div: Tensor | None = None,
 ) -> Tensor:
     """Projects xy0 points from img0 to img1 using depth0. Points that have an invalid depth='nan' are
         set to 'nan' (if bilinear sampling is used, all the 4 closest depth values must be valid to get a valid projection).
@@ -299,6 +301,9 @@ def reproject_2D_2D(
         border: if > 0, the points that project closer to the image borders are set to nan
         mode: depthmap interpolation mode, can be 'nearest' or 'bilinear'
         backend: 'torch' (reference chain) or 'triton' (fused kernel, no-grad)
+        depth_indices: optional ``(B,)`` int indices into ``depthmap0`` to avoid
+            gathering a ``(B, H, W)`` copy.
+        depth_div: optional ``(B,)`` per-pair scale divisors applied to sampled depth.
 
     Returns:
         xy0_proj: the projected keypoints in img1; invalid points (invalid depth,
@@ -314,11 +319,20 @@ def reproject_2D_2D(
             reproject_2D_2D_triton,
         )
 
-        xy_proj = reproject_2D_2D_triton(xy0, depthmap0, P0, P1, K0, K1)
+        xy_proj = reproject_2D_2D_triton(
+            xy0, depthmap0, P0, P1, K0, K1,
+            depth_indices=depth_indices, depth_div=depth_div,
+        )  # fmt: skip
         return xy_proj
 
     if backend not in ("torch", "triton"):
         raise ValueError(f"Unknown backend {backend!r}; expected 'torch' or 'triton'")
+
+    if depth_indices is not None:
+        depthmap0 = depthmap0[depth_indices]
+    if depth_div is not None:
+        view = (-1, 1, 1) if depthmap0.dim() == 3 else (-1, 1)
+        depthmap0 = depthmap0 / depth_div.view(*view)
 
     if depthmap0.dim() == 3:
         selected_depths0, _ = grid_sample_nan(xy0, depthmap0, mode=mode)  # Bxn
@@ -399,7 +413,9 @@ def _world_points(xy, d, K, P):
     return (x - P[:, None, :3, 3]) @ P[:, :3, :3]  # R^T (x - t), row form
 
 
-def _pair_depth_scale(kpts0, kpts1, depth0, depth1, P0, P1, K0, shape1, border):
+def _pair_depth_scale(
+    kpts0, kpts1, depth0, depth1, P0, P1, K0, shape1, border, src=None, dst=None
+):
     """Per-pair median of ``depth1`` at ``kpts1`` over the depth, in camera 1, of
     the point ``kpts0`` lifts with ``depth0``; 1 where no point lands.
 
@@ -408,10 +424,19 @@ def _pair_depth_scale(kpts0, kpts1, depth0, depth1, P0, P1, K0, shape1, border):
     maps where the forward trip lands.
     """
     H, W = depth0.shape[-2:]
-    b = torch.arange(kpts0.shape[0], device=kpts0.device)[:, None]
+    b0 = (
+        src[:, None]
+        if src is not None
+        else torch.arange(kpts0.shape[0], device=kpts0.device)[:, None]
+    )
+    b1 = (
+        dst[:, None]
+        if dst is not None
+        else torch.arange(kpts0.shape[0], device=kpts0.device)[:, None]
+    )
     u0 = (kpts0[..., 0] + 0.5).floor().long().clamp(0, W - 1)
     v0 = (kpts0[..., 1] + 0.5).floor().long().clamp(0, H - 1)
-    d0 = depth0[b, v0, u0]
+    d0 = depth0[b0, v0, u0]
     xw = _world_points(kpts0, d0, K0, P0)
     z1 = (xw * P1[:, None, 2, :3]).sum(-1) + P1[:, 2, 3, None]
     ok = (
@@ -423,14 +448,14 @@ def _pair_depth_scale(kpts0, kpts1, depth0, depth1, P0, P1, K0, shape1, border):
     xy1 = torch.where(ok[..., None], kpts1, torch.zeros_like(kpts1))
     u1 = (xy1[..., 0] + 0.5).floor().long().clamp(0, W - 1)
     v1 = (xy1[..., 1] + 0.5).floor().long().clamp(0, H - 1)
-    d1 = depth1[b, v1, u1]
+    d1 = depth1[b1, v1, u1]
     ok = ok & (z1 > 0) & (d1 > 0)
     ratio = torch.where(ok, d1 / z1, torch.full_like(d1, float("nan")))
     scale = ratio.nanmedian(dim=1).values
     return torch.where(torch.isfinite(scale), scale, torch.ones_like(scale))
 
 
-def _lifted_depth(kpts, depth, P_from, P_to, K_from):
+def _lifted_depth(kpts, depth, P_from, P_to, K_from, idx=None, div=None):
     """``(B, n)`` depth, in camera ``P_to``, of the points ``kpts`` lifts with
     ``depth`` from camera ``P_from``.
 
@@ -439,11 +464,17 @@ def _lifted_depth(kpts, depth, P_from, P_to, K_from):
     mask them).
     """
     H, W = depth.shape[-2:]
-    b = torch.arange(kpts.shape[0], device=kpts.device)[:, None]
+    b = (
+        idx[:, None]
+        if idx is not None
+        else torch.arange(kpts.shape[0], device=kpts.device)[:, None]
+    )
     xy = kpts.nan_to_num(0.0)
     u = (xy[..., 0] + 0.5).floor().long().clamp(0, W - 1)
     v = (xy[..., 1] + 0.5).floor().long().clamp(0, H - 1)
     d = depth[b, v, u]
+    if div is not None:
+        d = d / div[:, None]
     xw = _world_points(xy, d, K_from, P_from)
     return (xw * P_to[:, None, 2, :3]).sum(-1) + P_to[:, 2, 3, None]
 
@@ -472,12 +503,11 @@ def _round_trip_inliers(
     all_Ps, all_Ks, all_depths_stacked, all_shapes = inputs
     P0_batch, P1_batch = all_Ps[src], all_Ps[dst]
     K0_batch, K1_batch = all_Ks[src], all_Ks[dst]
-    depths_i, depths_j = all_depths_stacked[src], all_depths_stacked[dst]
     shapes_i, shapes_j = all_shapes[src], all_shapes[dst]
 
     kpts1 = reproject_2D_2D(
         xy0=kpts0,
-        depthmap0=depths_i,
+        depthmap0=all_depths_stacked,
         P0=P0_batch,
         P1=P1_batch,
         K0=K0_batch,
@@ -485,17 +515,18 @@ def _round_trip_inliers(
         img1_shape=shapes_j,
         border=border,
         backend="triton",
+        depth_indices=src,
     )
+    depth_div = None
     if rescale:
-        scale = _pair_depth_scale(
-            kpts0, kpts1, depths_i, depths_j, P0_batch, P1_batch, K0_batch,
-            shapes_j, border,
+        depth_div = _pair_depth_scale(
+            kpts0, kpts1, all_depths_stacked, all_depths_stacked, P0_batch, P1_batch,
+            K0_batch, shapes_j, border, src=src, dst=dst,
         )  # fmt: skip
-        depths_j = depths_j / scale[:, None, None]
 
     kpts0_back = reproject_2D_2D(
         xy0=kpts1,
-        depthmap0=depths_j,
+        depthmap0=all_depths_stacked,
         P0=P1_batch,
         P1=P0_batch,
         K0=K1_batch,
@@ -503,6 +534,8 @@ def _round_trip_inliers(
         img1_shape=shapes_i,
         border=border,
         backend="triton",
+        depth_indices=dst,
+        depth_div=depth_div,
     )
 
     nan_mask = torch.isnan(kpts1).any(dim=-1) | torch.isnan(kpts0_back).any(dim=-1)
@@ -524,8 +557,18 @@ def _round_trip_inliers(
 
     valid_mask = (~nan_mask) & reproj_mask & border_mask & src_mask
     if cheirality:
-        z_dst = _lifted_depth(kpts0, depths_i, P0_batch, P1_batch, K0_batch)
-        z_src = _lifted_depth(kpts1, depths_j, P1_batch, P0_batch, K1_batch)
+        z_dst = _lifted_depth(
+            kpts0, all_depths_stacked, P0_batch, P1_batch, K0_batch, idx=src
+        )
+        z_src = _lifted_depth(
+            kpts1,
+            all_depths_stacked,
+            P1_batch,
+            P0_batch,
+            K1_batch,
+            idx=dst,
+            div=depth_div,
+        )
         valid_mask = valid_mask & (z_dst > 0) & (z_src > 0)
     return valid_mask.sum(dim=1)
 
@@ -659,7 +702,7 @@ def _round_trip_camera_torch(
 def pair_magnification(
     pairs, images, intrinsics, poses, device="cuda", sampling_factor=10,
     border=10, rel_tol=0.1, min_points=20, batch_size=256, signed=False,
-    camera=None,
+    camera=None, return_both=False,
 ):  # fmt: skip
     """Scale ratio between the two views of each pair, ``max(m, 1 / m)``.
 
@@ -690,6 +733,7 @@ def pair_magnification(
             inside test and the depth read; ``m`` keeps the pinhole focals.
             Why: once a lens's depth scale has moved, the raw depths of two
             lenses disagree and every pair would read as unmeasured (1).
+        return_both: When ``True``, return ``(unsigned, signed)`` medians in one pass.
 
     Returns:
         ``(len(pairs),)`` float64 tensor.
@@ -711,6 +755,11 @@ def pair_magnification(
     idx_i_all = torch.tensor([name_to_idx[p[0]] for p in pairs], device=device)
     idx_j_all = torch.tensor([name_to_idx[p[1]] for p in pairs], device=device)
     out = torch.ones(len(pairs), dtype=torch.float64, device=device)
+    out_s = (
+        torch.ones(len(pairs), dtype=torch.float64, device=device)
+        if return_both
+        else None
+    )
     for s in range(0, len(pairs), batch_size):
         i, j = idx_i_all[s : s + batch_size], idx_j_all[s : s + batch_size]
         Ki, Kj = Ks[i], Ks[j]
@@ -746,13 +795,20 @@ def pair_magnification(
         dj = D[j][b, vv, uu]
         ok = inside & ((dj - zj).abs() < rel_tol * zj)  # NaN depth fails
         m = (Kj[:, 0, 0, None] / zj) / (Ki[:, 0, 0, None] / zi)
-        if not signed:
-            m = torch.maximum(m, 1.0 / m)
-        med = torch.nanmedian(torch.where(ok, m, torch.nan), dim=1).values
-        out[s : s + batch_size] = torch.where(
-            ok.sum(1) >= min_points, med, torch.ones_like(med)
-        )
-    return out
+        enough = ok.sum(1) >= min_points
+        if return_both:
+            med_s = torch.nanmedian(torch.where(ok, m, torch.nan), dim=1).values
+            mu = torch.maximum(m, 1.0 / m)
+            med_u = torch.nanmedian(torch.where(ok, mu, torch.nan), dim=1).values
+            ones = torch.ones_like(med_u)
+            out[s : s + batch_size] = torch.where(enough, med_u, ones)
+            out_s[s : s + batch_size] = torch.where(enough, med_s, ones)
+        else:
+            if not signed:
+                m = torch.maximum(m, 1.0 / m)
+            med = torch.nanmedian(torch.where(ok, m, torch.nan), dim=1).values
+            out[s : s + batch_size] = torch.where(enough, med, torch.ones_like(med))
+    return (out, out_s) if return_both else out
 
 
 def limit_cross_camera_magnification(

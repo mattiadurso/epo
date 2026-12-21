@@ -321,7 +321,7 @@ def resize_geometry(width, height, target_size, load_with_pad):
 
 
 def _process_single_image(
-    image_path, images_path, target_size, load_with_pad, also_sizes=()
+    image_path, images_path, target_size, load_with_pad, also_sizes=(), as_uint8=False
 ):
     """Helper function to process a single image.
 
@@ -334,8 +334,11 @@ def _process_single_image(
     also = {s: _resize_rgb(rgb, width, height, s, load_with_pad) for s in also_sizes}
     square, coords, scale = _resize_rgb(rgb, width, height, target_size, load_with_pad)
 
-    # CHW uint8 → CHW float32 ∈ [0, 1] (same semantics as torchvision ToTensor)
-    img_tensor = square.contiguous().float().div_(255.0)
+    if as_uint8:
+        img_tensor = square.contiguous()
+    else:
+        # CHW uint8 → CHW float32 ∈ [0, 1] (same semantics as torchvision ToTensor)
+        img_tensor = square.contiguous().float().div_(255.0)
 
     return relative_image_name(image_path, images_path), img_tensor, coords, scale, also
 
@@ -419,6 +422,7 @@ def load_and_preprocess_images(
     images_dict = {}
 
     # Process images in parallel
+    as_uint8 = dtype == torch.uint8
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Submit all tasks
         futures = [
@@ -429,6 +433,7 @@ def load_and_preprocess_images(
                 target_size,
                 load_with_pad,
                 also_sizes,
+                as_uint8,
             )
             for img_path in image_path_list
         ]

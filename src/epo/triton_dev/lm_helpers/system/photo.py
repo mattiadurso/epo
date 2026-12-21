@@ -107,9 +107,10 @@ def _photo_mark_kernel(  # noqa: PLR0913
     ks_ptr, kt_ptr, als_ptr, alt_ptr, rts_ptr, tts_ptr, hw_ptr, dt_ptr,
     k1s_ptr, k1t_ptr, k2s_ptr, k2t_ptr, asps_ptr, aspt_ptr, bin_ptr,
     site_ptr, n_site, pok_ptr, out_ptr, w_ptr, live_ptr, idx_ptr, cnt_ptr,
-    P, Hc, Wc, clamp_max, min_depth,
+    order_ptr, P, Hc, Wc, clamp_max, min_depth,
     BLOCK_P: tl.constexpr, HAS_K2: tl.constexpr, HAS_BIN: tl.constexpr,
     KF: tl.constexpr, WEIGHT: tl.constexpr, HAS_LIVE: tl.constexpr,
+    HAS_ORDER: tl.constexpr,
 ):  # fmt: skip
     """Grid ``(ceil(P / BLOCK_P), rows)``: store the lanes without a site
     (shift 0, weight 1) and append the others' ``p`` to the row's ``idx[row]``
@@ -119,7 +120,7 @@ def _photo_mark_kernel(  # noqa: PLR0913
     site on any lane.
     """
     blk = tl.program_id(0)
-    row = tl.program_id(1)
+    row = tl.load(order_ptr + tl.program_id(1)) if HAS_ORDER else tl.program_id(1)
     p = blk * BLOCK_P + tl.arange(0, BLOCK_P)
     mask = p < P
     src = tl.load(src_ptr + row)
@@ -154,17 +155,17 @@ def _photo_search_kernel(  # noqa: PLR0913
     ks_ptr, kt_ptr, als_ptr, alt_ptr, rts_ptr, tts_ptr, hw_ptr, dt_ptr,
     k1s_ptr, k1t_ptr, k2s_ptr, k2t_ptr, asps_ptr, aspt_ptr, bin_ptr,
     site_ptr, n_site, prof_ptr, pok_ptr, grey_ptr, out_ptr, w_ptr, idx_ptr, cnt_ptr,
-    P, Hc, Wc, clamp_max, min_depth, search, step, ncc_min, w_floor,
+    order_ptr, P, Hc, Wc, clamp_max, min_depth, search, step, ncc_min, w_floor,
     BLOCK_P: tl.constexpr, T: tl.constexpr, TP: tl.constexpr, NS: tl.constexpr,
     HAS_K2: tl.constexpr, HAS_BIN: tl.constexpr, KF: tl.constexpr,
-    WEIGHT: tl.constexpr, W_POW: tl.constexpr,
+    WEIGHT: tl.constexpr, W_POW: tl.constexpr, HAS_ORDER: tl.constexpr,
 ):  # fmt: skip
     """Grid ``(ceil(P / BLOCK_P), rows)``: ``BLOCK_P`` of the row's ``cnt[row]``
     lanes in ``idx[row]``, the NCC search along the site normal and the lanes'
     shift (and weight). Rows stay whole, so the row's camera stays per program.
     """
     blk = tl.program_id(0)
-    row = tl.program_id(1)
+    row = tl.load(order_ptr + tl.program_id(1)) if HAS_ORDER else tl.program_id(1)
     n = tl.load(cnt_ptr + row)
     if blk * BLOCK_P < n:
         q = blk * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -227,7 +228,7 @@ def photo_shifts_triton(  # noqa: PLR0913
     edges, depth, a, pad, src, tgt, k_s, alpha_s, k_t, alpha_t, R_ts, t_ts,
     hw_t, dt, prof, pok, grey, site, out, clamp_max, min_depth, cfg,
     k1_s=None, k1_t=None, k2_s=None, k2_t=None, asp_s=None, asp_t=None,
-    bins=None, n_fields=1, block_p=64, wout=None, live=None, **_,
+    bins=None, n_fields=1, block_p=64, wout=None, live=None, order=None, **_,
 ):  # fmt: skip
     """Fill ``out`` (``(m, P)`` float32) with the shift of every lane of the ``m`` rows.
 
@@ -255,21 +256,23 @@ def photo_shifts_triton(  # noqa: PLR0913
     )  # fmt: skip
     wptr = out if wout is None else wout
     flags = dict(HAS_K2=k2_s is not None, HAS_BIN=bins is not None, KF=n_fields,
-                 WEIGHT=wout is not None)  # fmt: skip
+                 WEIGHT=wout is not None, HAS_ORDER=order is not None)  # fmt: skip
+    ord_ptr = src if order is None else order.contiguous()
     idx = torch.empty(m * P, dtype=torch.int32, device=out.device)
     cnt = torch.zeros(m, dtype=torch.int32, device=out.device)
-    _photo_mark_kernel[(triton.cdiv(P, block_p), m)](
-        *common, *row_args, pok.contiguous(), out, wptr,
-        src if live is None else live, idx, cnt,
-        P, dt.shape[-2], dt.shape[-1], float(clamp_max), min_depth,
-        BLOCK_P=block_p, HAS_LIVE=live is not None, num_warps=4, **flags,
-    )  # fmt: skip
-    _photo_search_kernel[(triton.cdiv(P, block_p), m)](
-        *common, *row_args, prof.contiguous(), pok.contiguous(), grey.contiguous(),
-        out, wptr, idx, cnt,
-        P, dt.shape[-2], dt.shape[-1], float(clamp_max), min_depth,
-        float(cfg["search"]), float(cfg["step"]), float(cfg["ncc_min"]), float(w_floor),
-        BLOCK_P=block_p, T=T, TP=triton.next_power_of_2(T), NS=ns, W_POW=w_pow,
-        num_warps=4, **flags,
-    )  # fmt: skip
+    with torch.cuda.device(out.device):
+        _photo_mark_kernel[(triton.cdiv(P, block_p), m)](
+            *common, *row_args, pok.contiguous(), out, wptr,
+            src if live is None else live, idx, cnt, ord_ptr,
+            P, dt.shape[-2], dt.shape[-1], float(clamp_max), min_depth,
+            BLOCK_P=block_p, HAS_LIVE=live is not None, num_warps=4, **flags,
+        )  # fmt: skip
+        _photo_search_kernel[(triton.cdiv(P, block_p), m)](
+            *common, *row_args, prof.contiguous(), pok.contiguous(), grey.contiguous(),
+            out, wptr, idx, cnt, ord_ptr,
+            P, dt.shape[-2], dt.shape[-1], float(clamp_max), min_depth,
+            float(cfg["search"]), float(cfg["step"]), float(cfg["ncc_min"]), float(w_floor),
+            BLOCK_P=block_p, T=T, TP=triton.next_power_of_2(T), NS=ns, W_POW=w_pow,
+            num_warps=4, **flags,
+        )  # fmt: skip
     return out

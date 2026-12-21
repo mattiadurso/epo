@@ -49,7 +49,9 @@ def _edt_1d_sq_kernel(
     s_outer,
     s_inner,
     s_q,
+    LARGE,
     BLOCK: tl.constexpr,
+    HAS_LARGE: tl.constexpr,
 ):
     """One line per lane; each lane runs FH 1D EDT on its line.
 
@@ -80,27 +82,29 @@ def _edt_1d_sq_kernel(
     s = tl.zeros([BLOCK], dtype=tl.float32)
     for q in range(1, N):
         fq = tl.load(f_row + q * s_q, mask=on, other=0.0)
-        q_f = q.to(tl.float32)
-        qq = q_f * q_f
-        # Pop dominated parabolas; stop at k == 0 (never below the
-        # workspace row).
-        pop = on
-        while tl.max(pop.to(tl.int32), 0) > 0:
+        active = on & (fq < LARGE) if HAS_LARGE else on
+        if tl.max(active.to(tl.int32), 0) > 0:
+            q_f = q.to(tl.float32)
+            qq = q_f * q_f
+            # Pop dominated parabolas; stop at k == 0 (never below the
+            # workspace row).
+            pop = active
+            while tl.max(pop.to(tl.int32), 0) > 0:
+                kk = k.to(tl.int64) * L
+                vk = tl.load(v_col + kk, mask=pop, other=0)
+                fvk = tl.load(f_row + vk * s_q, mask=pop, other=0.0)
+                vk_f = vk.to(tl.float32)
+                s_new = (fq + qq - fvk - vk_f * vk_f) / (2.0 * (q_f - vk_f))
+                zk = tl.load(z_col + kk, mask=pop, other=0.0)
+                s = tl.where(pop, s_new, s)
+                stop = (s_new > zk) | (k == 0)
+                k = tl.where(pop & ~stop, k - 1, k)
+                pop = pop & ~stop
+            k = tl.where(active, k + 1, k)
             kk = k.to(tl.int64) * L
-            vk = tl.load(v_col + kk, mask=pop, other=0)
-            fvk = tl.load(f_row + vk * s_q, mask=pop, other=0.0)
-            vk_f = vk.to(tl.float32)
-            s_new = (fq + qq - fvk - vk_f * vk_f) / (2.0 * (q_f - vk_f))
-            zk = tl.load(z_col + kk, mask=pop, other=0.0)
-            s = tl.where(pop, s_new, s)
-            stop = (s_new > zk) | (k == 0)
-            k = tl.where(pop & ~stop, k - 1, k)
-            pop = pop & ~stop
-        k = k + 1
-        kk = k.to(tl.int64) * L
-        tl.store(v_col + kk, zero + q, mask=on)
-        tl.store(z_col + kk, s, mask=on)
-        tl.store(z_col + kk + L, tl.full([BLOCK], _INF, tl.float32), mask=on)
+            tl.store(v_col + kk, zero + q, mask=active)
+            tl.store(z_col + kk, s, mask=active)
+            tl.store(z_col + kk + L, tl.full([BLOCK], _INF, tl.float32), mask=active)
 
     # Backward fill: each output pixel q reads from its dominating parabola
     k = zero
@@ -115,10 +119,13 @@ def _edt_1d_sq_kernel(
         fvk = tl.load(f_row + vk * s_q, mask=on, other=0.0)
         vk_f = vk.to(tl.float32)
         dq = q_f - vk_f
-        tl.store(o_row + q * s_q, dq * dq + fvk, mask=on)
+        val = dq * dq + fvk
+        if HAS_LARGE:
+            val = tl.where(fvk < LARGE, val, LARGE)
+        tl.store(o_row + q * s_q, val, mask=on)
 
 
-def _edt_1d_sq_triton(f, out, n_lines, N, inner, s_outer, s_inner, s_q):
+def _edt_1d_sq_triton(f, out, n_lines, N, inner, s_outer, s_inner, s_q, large=None):
     """Squared 1D EDT of the ``n_lines`` lines of ``f`` (address rule of
     :func:`_edt_1d_sq_kernel`) into ``out``, at most ``_EDT_LINES`` lines
     per launch (the workspace is per line).
@@ -127,16 +134,16 @@ def _edt_1d_sq_triton(f, out, n_lines, N, inner, s_outer, s_inner, s_q):
     envelopes, and wider programs only wait longer for their slowest lane.
     """
     cap = min(n_lines, _EDT_LINES)
-    v = torch.zeros((N, cap), dtype=torch.int32, device=f.device)
-    # Pre-fill z with +inf so any defensive read past the envelope tail
-    # is well-defined and stops the backward sweep instead of walking off.
-    z = torch.full((N + 1, cap), float("inf"), dtype=torch.float32, device=f.device)
+    v = torch.empty((N, cap), dtype=torch.int32, device=f.device)
+    z = torch.empty((N + 1, cap), dtype=torch.float32, device=f.device)
+    has_large = large is not None
+    large_f = float(large) if has_large else 0.0
     with torch.cuda.device(f.device):
         for line0 in range(0, n_lines, cap):
             n = min(cap, n_lines - line0)
             _edt_1d_sq_kernel[(triton.cdiv(n, 32),)](
                 f, out, v, z, line0, n, cap, N, inner, s_outer, s_inner, s_q,
-                BLOCK=32, num_warps=1,
+                large_f, BLOCK=32, HAS_LARGE=has_large, num_warps=1,
             )  # fmt: skip
 
 
@@ -217,10 +224,10 @@ def distance_transform_l2_triton(
             num_warps=max(1, min(16, triton.next_power_of_2(W) // 128)),
         )  # fmt: skip
     else:
-        _edt_1d_sq_triton(f, g, B * H, W, 1, W, 0, 1)
+        _edt_1d_sq_triton(f, g, B * H, W, 1, W, 0, 1, large=LARGE)
 
     # Pass 2: 1D EDT along columns, read in place (stride W): no transpose.
-    _edt_1d_sq_triton(g, f, B * W, H, W, H * W, 1, W)
+    _edt_1d_sq_triton(g, f, B * W, H, W, H * W, 1, W, large=LARGE)
 
     out = f if squared else torch.sqrt(f)
     return out.view(*lead, H, W)

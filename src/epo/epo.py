@@ -689,6 +689,7 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         debug=False,
         gt_path=None,
         opt="optimized_reconstruction/_current_test",
+        compute_mre=True,
     ):
         """Main optimization loop.
 
@@ -710,6 +711,7 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             debug (bool, optional): Whether to enable debug mode. Default is False.
             gt_path (str, optional): Path to the ground truth data. Default is None.
             opt (str, optional): Path to the optimization output. Default is "optimized_reconstruction/_current_test".
+            compute_mre (bool, optional): Compute mean reprojection error after optimization. Default is True.
 
         """
         assert early_stop in ["none", "pose", "loss"]
@@ -1079,17 +1081,18 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         # With granular logging off, none of those keys are populated, so we
         # skip the snapshot/restore + the dedicated `mre` measurement entirely
         # and just run the side-effect call.
-        if log_t:
-            _mre_pbi = self.timings["prepare_batched_inputs"]
-            _mre_fp = self.timings["forward_pass"]
-            _mre_t0 = time.perf_counter()
-            self.compute_mre()
-            self._sync()
-            self.timings["mre"] = time.perf_counter() - _mre_t0
-            self.timings["prepare_batched_inputs"] = _mre_pbi
-            self.timings["forward_pass"] = _mre_fp
-        else:
-            self.compute_mre()
+        if compute_mre:
+            if log_t:
+                _mre_pbi = self.timings["prepare_batched_inputs"]
+                _mre_fp = self.timings["forward_pass"]
+                _mre_t0 = time.perf_counter()
+                self.compute_mre()
+                self._sync()
+                self.timings["mre"] = time.perf_counter() - _mre_t0
+                self.timings["prepare_batched_inputs"] = _mre_pbi
+                self.timings["forward_pass"] = _mre_fp
+            else:
+                self.compute_mre()
         if self.verbose:
             self.print_summary()
 

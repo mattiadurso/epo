@@ -266,3 +266,270 @@ def test_line_search_joint_step_avoids_depth_overshoot():
     assert (
         s_s == s_p == 0.25 and torch.equal(c_s, c_p) and torch.equal(p_s["a"], p_p["a"])
     )
+
+
+def test_solve_schur_triton_matches_torch_and_cuda_graph():
+    """CUDA FP32 Triton Schur matches Torch in both IEEE and TF32 modes,
+    respects ``live`` bounds (including ``live=0``) and zero-``h`` edges, and
+    replays a single CUDA graph across multiple ``lam`` values identically.
+    """
+    import pytest
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    from epo.lm_helpers import solve as smod
+    from epo.lm_helpers.graph import ReplayGraph
+
+    H, g, land, rows, idx = _schur_problem(dtype=torch.float32)
+    dev = torch.device("cuda")
+    H, g, idx = H.to(dev), g.to(dev), idx.to(dev)
+
+    def _to_cuda(k, v):
+        if torch.is_tensor(v):
+            return v.to(dev)
+        if k == "buckets":
+            return [(bi.to(dev), Db, off) for bi, Db, off in v]
+        if k == "plans":
+            return {}
+        return v
+
+    land = {k: _to_cuda(k, v) for k, v in land.items()}
+    land["triton"] = True  # _schur_problem builds on CPU (triton=False)
+    P = land["V"].shape[1]
+    prev_prec = torch.get_float32_matmul_precision()
+    try:
+        for prec, rtol, atol in (("highest", 1e-5, 1e-5), ("high", 3e-3, 1e-4)):
+            torch.set_float32_matmul_precision(prec)
+            # Torch reference via backend flag (also tests lm_backend="torch" bypass).
+            land_torch = dict(land, plans={}, triton=False)
+            dc_r, dl_r, own_r = smod.solve_schur(
+                H, g, land_torch, 1e-2, idx, split=True
+            )
+            # Verify Triton path is genuinely invoked when triton=True and bypassed when False.
+            called = {"red": 0, "bk": 0}
+            orig_red, orig_bk = smod.schur_reduce_triton, smod.schur_back_triton
+
+            def spy_red(*a, _c=called, _fn=orig_red, **k):
+                _c["red"] += 1
+                return _fn(*a, **k)
+
+            def spy_bk(*a, _c=called, _fn=orig_bk, **k):
+                _c["bk"] += 1
+                return _fn(*a, **k)
+
+            smod.schur_reduce_triton, smod.schur_back_triton = spy_red, spy_bk
+            try:
+                smod.solve_schur(H, g, land_torch, 1e-2, idx, split=True)
+                assert called == {"red": 0, "bk": 0}
+                dc_t, dl_t, own_t = smod.solve_schur(H, g, land, 1e-2, idx, split=True)
+                assert called == {"red": 1, "bk": 1}
+            finally:
+                smod.schur_reduce_triton, smod.schur_back_triton = orig_red, orig_bk
+            assert torch.allclose(dc_t, dc_r, rtol=rtol, atol=atol)
+            assert torch.allclose(dl_t, dl_r, rtol=rtol, atol=atol)
+            assert torch.allclose(own_t, own_r, rtol=1e-5, atol=1e-6)
+            # Unsplit must match split dc/dl bit-for-bit.
+            dc_u, dl_u = smod.solve_schur(H, g, land, 1e-2, idx, split=False)
+            assert torch.equal(dc_u, dc_t) and torch.equal(dl_u, dl_t)
+
+        # Single NaN in h must propagate NaN through the Schur solve (check_ok=False),
+        # never silently zero the Schur correction.
+        land_nan = dict(land, plans={}, h=land["h"].clone())
+        land_nan["h"][0, 0] = float("nan")
+        dc_n, dl_n, own_n, chk_n = smod.solve_schur_try(
+            H, g, land_nan, 1e-2, idx, split=True
+        )
+        assert not smod.check_ok(chk_n)
+        assert not torch.isfinite(dl_n).all()
+
+        # Live=0 on a genuinely free image must stay finite and zero.
+        free_img = next(i for i, f in enumerate(rows["free_depth"]) if f)
+        land_live = dict(land, plans={})
+        live = torch.full((land["h"].shape[0],), P, device=dev, dtype=torch.int32)
+        live[free_img] = 0
+        land_live["live"] = live
+        land_live["h"] = land["h"].clone()
+        land_live["g"] = land["g"].clone()
+        land_live["h"][free_img] = 0.0
+        land_live["g"][free_img] = 0.0
+        dc_l, dl_l, own_l = smod.solve_schur(H, g, land_live, 1e-2, idx, split=True)
+        assert torch.isfinite(dc_l).all() and torch.isfinite(dl_l).all()
+        assert torch.isfinite(own_l).all()
+        assert (
+            float(dl_l[free_img].abs().max()) == 0.0
+            and float(own_l[free_img].abs().max()) == 0.0
+        )
+
+        # Zero-h (and zero-V/g) system must stay finite.
+        land_z = dict(
+            land,
+            plans={},
+            h=torch.zeros_like(land["h"]),
+            g=torch.zeros_like(land["g"]),
+            V=torch.zeros_like(land["V"]),
+        )
+        dc_z, dl_z, own_z = smod.solve_schur(H, g, land_z, 1e-2, idx, split=True)
+        assert (
+            torch.isfinite(dc_z).all()
+            and torch.isfinite(dl_z).all()
+            and torch.isfinite(own_z).all()
+        )
+
+        # Empty landmark layout (e.g. all depths frozen) must match Torch cleanly.
+        land_empty = dict(
+            land,
+            plans={},
+            buckets=[],
+            V=torch.empty(0, P, device=dev, dtype=torch.float32),
+            gidx=torch.empty(0, device=dev, dtype=torch.long),
+        )
+        dc_em, dl_em, own_em = smod.solve_schur(H, g, land_empty, 1e-2, idx, split=True)
+        dc_er, dl_er, own_er = smod.solve_schur(
+            H, g, dict(land_empty, triton=False), 1e-2, idx, split=True
+        )
+        assert torch.allclose(dc_em, dc_er, rtol=1e-6, atol=1e-6)
+        assert torch.equal(dl_em, dl_er) and torch.equal(own_em, own_er)
+
+        # Single captured CUDA graph replayed across multiple lambdas matches eager
+        # in both high (tf32x3) and highest (ieee) precisions.
+        for prec in ("high", "highest"):
+            torch.set_float32_matmul_precision(prec)
+            lam_t = torch.full((), 1e-2, dtype=torch.float64, device=dev)
+            smod.solve_schur(H, g, land, 1e-2, idx, split=True)  # prime plans/kernels
+            graph = ReplayGraph(
+                lambda lt: smod.solve_schur_try(H, g, land, lt, idx, split=True),
+                [lam_t],
+                warmup=0,
+            )
+            for lam in (1e-3, 1e-1, 10.0):
+                lam_t.fill_(lam)
+                dc_g, dl_g, own_g, chk = graph(lam_t)
+                assert smod.check_ok(chk)
+                dc_e, dl_e, own_e = smod.solve_schur(H, g, land, lam, idx, split=True)
+                assert (
+                    torch.equal(dc_g, dc_e)
+                    and torch.equal(dl_g, dl_e)
+                    and torch.equal(own_g, own_e)
+                )
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)
+
+
+def test_schur_reduce_triton_multitile_symmetry_and_extremes():
+    """Multi-tile (Di > 64), multi-bucket parity vs FP64, bitwise symmetry &
+    numerical PSD of raw Gram tiles, and denominator extremes (4e-38, 0, +Inf).
+    """
+    import pytest
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    from epo.triton_dev.lm_helpers.solve import schur_back_triton, schur_reduce_triton
+
+    dev = torch.device("cuda")
+    torch.manual_seed(7)
+    N, P = 6, 4096
+    D_list = [33, 65, 83, 129, 0, 140]
+    b0 = torch.tensor([0, 1, 2], device=dev, dtype=torch.long)
+    b1 = torch.tensor([3, 4, 5], device=dev, dtype=torch.long)
+    Db0, Db1 = 96, 160
+    off0, off1 = 0, 3 * Db0
+    n_vrows = off1 + 3 * Db1
+    n_c = 180
+    V = torch.randn(n_vrows, P, device=dev, dtype=torch.float32)
+    gidx = torch.randint(0, n_c, (n_vrows,), device=dev, dtype=torch.long)
+    live = torch.tensor([4096, 2049, 100, 3500, 0, 4096], device=dev, dtype=torch.int32)
+    buckets = [(b0, Db0, off0), (b1, Db1, off1)]
+    for b_idx, Db, off in buckets:
+        for pos, img in enumerate(b_idx.tolist()):
+            Di = D_list[img]
+            V[off + pos * Db + Di : off + (pos + 1) * Db] = 0.0
+            gidx[off + pos * Db + Di : off + (pos + 1) * Db] = n_c
+            V[off + pos * Db : off + (pos + 1) * Db, int(live[img]) :] = 0.0
+    denom = torch.rand(N, P, device=dev, dtype=torch.float32) * 50.0 + 1e-3
+    gl = torch.randn(N, P, device=dev, dtype=torch.float32)
+    for i in range(N):
+        gl[i, int(live[i]) :] = 0.0
+    land = {
+        "V": V, "h": denom, "g": gl, "gidx": gidx, "n_c": n_c,
+        "v_scale": 0.25, "D": D_list, "buckets": buckets, "live": live, "plans": {},
+    }  # fmt: skip
+
+    prev_prec = torch.get_float32_matmul_precision()
+    try:
+        for prec in ("high", "highest"):
+            torch.set_float32_matmul_precision(prec)
+            S_all, g_all, dl_own = schur_reduce_triton(land, denom, split=True)
+            sbase = gbase = 0
+            for b_idx, Db, off in buckets:
+                for pos, img in enumerate(b_idx.tolist()):
+                    Di = D_list[img]
+                    L = int(live[img])
+                    Si = S_all[
+                        sbase + pos * Db * Db : sbase + (pos + 1) * Db * Db
+                    ].view(Db, Db)
+                    gi = g_all[gbase + pos * Db : gbase + (pos + 1) * Db]
+                    # Off-diagonal mirroring + symmetric W @ W^T => exact symmetry
+                    assert torch.equal(Si, Si.T)
+                    if Di == 0 or L == 0:
+                        assert float(Si.abs().max()) == 0.0
+                        continue
+                    Vi64 = V[off + pos * Db : off + pos * Db + Di, :L].double()
+                    di64 = denom[img, :L].double()
+                    gl64 = gl[img, :L].double()
+                    S_ref = (Vi64 / di64[None, :]) @ Vi64.T
+                    g_ref = Vi64 @ (gl64 / di64)
+                    rel_S = (Si[:Di, :Di].double() - S_ref).norm() / S_ref.norm()
+                    rel_g = (gi[:Di].double() - g_ref).norm() / g_ref.norm()
+                    assert float(rel_S) < 5e-6
+                    assert float(rel_g) < 5e-6
+                    # Numerical PSD check (up to FP32 accumulation noise)
+                    eigs = torch.linalg.eigvalsh(Si[:Di, :Di].double())
+                    assert float(eigs.min()) >= -1e-6 * float(eigs.max().clamp(min=1.0))
+                    assert torch.allclose(
+                        dl_own[img, :L], (-gl64 / di64).float(), rtol=1e-5, atol=1e-6
+                    )
+                sbase += len(b_idx) * Db * Db
+                gbase += len(b_idx) * Db
+
+            # Back-sub parity on the same multi-bucket layout
+            dc = torch.randn(n_c, device=dev, dtype=torch.float64)
+            dl_k = schur_back_triton(dc, land, denom)
+            dc_pad = torch.cat([dc.float(), dc.new_zeros(1, dtype=torch.float32)])
+            dl_ref = torch.zeros_like(denom)
+            for b_idx, Db, off in buckets:
+                nb = b_idx.shape[0]
+                Vb = V[off : off + nb * Db].view(nb, Db, P)
+                gi_b = gidx[off : off + nb * Db].view(nb, Db)
+                cpl = torch.bmm(dc_pad[gi_b][:, None, :], Vb)[:, 0] * 0.25
+                dl_ref[b_idx] = -(gl[b_idx] + cpl) / denom[b_idx]
+            assert torch.allclose(dl_k, dl_ref, rtol=1e-5, atol=1e-5)
+
+        # Denominator extremes: tiny normal (4e-38), exact zero, +Inf.
+        V_ex = torch.zeros(16, 32, device=dev, dtype=torch.float32)
+        V_ex[0, 0] = 2e-19
+        V_ex[0, 1] = 3.0
+        V_ex[0, 2] = 5.0
+        db_ex = torch.ones(1, 32, device=dev, dtype=torch.float32)
+        db_ex[0, 0] = 4e-38
+        db_ex[0, 1] = 0.0
+        db_ex[0, 2] = float("inf")
+        gl_ex = torch.zeros(1, 32, device=dev, dtype=torch.float32)
+        gl_ex[0, 0] = 4e-38
+        gl_ex[0, 1] = 7.0
+        gl_ex[0, 2] = 9.0
+        land_ex = {
+            "V": V_ex, "h": db_ex, "g": gl_ex,
+            "gidx": torch.arange(16, device=dev, dtype=torch.long),
+            "n_c": 16, "v_scale": 1.0, "D": [16],
+            "buckets": [(torch.tensor([0], device=dev), 16, 0)],
+            "plans": {},
+        }  # fmt: skip
+        S_ex, g_ex, own_ex = schur_reduce_triton(land_ex, db_ex, split=True)
+        # Lane 0: (2e-19)^2 / 4e-38 = 1.0, own = -1.0; lanes 1 (0) & 2 (Inf) -> 0.0
+        assert abs(float(S_ex[0]) - 1.0) < 1e-4
+        assert abs(float(own_ex[0, 0]) - (-1.0)) < 1e-5
+        assert float(own_ex[0, 1]) == 0.0 and float(own_ex[0, 2]) == 0.0
+    finally:
+        torch.set_float32_matmul_precision(prev_prec)

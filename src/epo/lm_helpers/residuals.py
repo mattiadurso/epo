@@ -299,7 +299,7 @@ def _target_points(X_s, R_ts, t_ts, k_t, alpha_t, k1_t=None, k2_t=None, asp_t=No
     return out
 
 
-def _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext=False):
+def _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext=False, pp_scale_t=None):
     """``(m, P, 18)`` d residual / d local params from the DT gradient.
 
     Columns: ``[dtheta_s(3), dt_s(3), alpha_s, k1_s, dtheta_t(3), dt_t(3),
@@ -369,13 +369,14 @@ def _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext=False):
         a = 2 * geom["sp_s"] * inv
         c = -1 / (geom["s_s"] * geom["f_s"])
         cy = -1 / (geom["s_s"] * geom["fy_s"])
+        pps = 1.0 if pp_scale_t is None else pp_scale_t[:, None]
         cols += [
             (-gxs * r2_s * r2_s * inv)[..., None],  # k2_s
             (c * (zc * G_s[..., 0] - a * d_s[..., 0] * gxs))[..., None],  # cx_s
             (cy * (zc * G_s[..., 1] - a * d_s[..., 1] * gxs))[..., None],  # cy_s
             (f_t * geom["r2_t"] * geom["r2_t"] * gp)[..., None],  # k2_t
-            gx[..., None],  # cx_t
-            gy[..., None],  # cy_t
+            (gx * pps)[..., None],  # cx_t
+            (gy * pps)[..., None],  # cy_t
         ]
     cols += [(dr_dz * z)[..., None], dr_dz[..., None]]  # a_s, b_s
     return torch.cat(cols, -1)
@@ -506,6 +507,10 @@ def _feature_terms(feat, u, v, valid, grad=True):
     n_off = feat.get("n_off")
     if n_off is not None:  # edge lists: only the listed edges are sampled
         valid = valid & feat["listed"]
+    fin_r = torch.isfinite(r).all(dim=-1)
+    if grad:
+        fin_r = fin_r & torch.isfinite(gx).all(dim=-1) & torch.isfinite(gy).all(dim=-1)
+    valid = valid & fin_r
     n2 = torch.where(valid, (r * r).sum(-1), torch.zeros_like(u))
     if n_off is None:
         inv_n = 1.0 / valid.sum(1).clamp(min=1).to(n2.dtype)
@@ -515,7 +520,23 @@ def _feature_terms(feat, u, v, valid, grad=True):
         feat["record"].append(n2[valid].sqrt())
     if feat.get("record_full") is not None:  # and every row's norms
         feat["record_full"].append((n2.sqrt(), valid))
-    c2 = feat["cutoff"] ** 2
+    cut = feat["cutoff"]
+    if torch.is_tensor(cut):
+        if cut.ndim == 0:
+            c2 = cut.to(n2.dtype).square()
+            c2_6 = (cut.double().square() / 6.0).to(n2.dtype)
+        elif cut.ndim == 1 and cut.shape[0] == n2.shape[0]:
+            c2 = cut.to(n2.dtype).square()[:, None]
+            c2_6 = (cut.double().square() / 6.0).to(n2.dtype)
+        else:
+            raise ValueError(
+                f"feat['cutoff'] tensor must be 0-D or ({n2.shape[0]},), "
+                f"got {tuple(cut.shape)}"
+            )
+    else:
+        cf = float(cut)
+        c2 = cf * cf
+        c2_6 = c2 / 6.0
     zero = torch.zeros_like(n2)
     inside = valid & (n2 < c2)
     t = 1.0 - n2 / c2
@@ -524,10 +545,19 @@ def _feature_terms(feat, u, v, valid, grad=True):
     if n_off is None:
         cost_rows = rho.sum(1) * inv_n
     else:  # the unlisted edges, past the cutoff
-        cost_rows = (rho.sum(1) + n_off.to(rho.dtype) * (c2 / 6)) * inv_n
+        rsum = rho.sum(1)
+        off_cost = torch.where(
+            n_off > 0, n_off.to(rsum.dtype) * c2_6, torch.zeros_like(rsum)
+        )
+        cost_rows = (rsum + off_cost) * inv_n
     if not grad:
         return cost_rows, []
     w = w * inv_n[:, None]
+    fin3 = fin_r[..., None]
+    z3 = torch.zeros_like(r)
+    r = torch.where(fin3, r, z3)
+    gx = torch.where(fin3, gx, z3)
+    gy = torch.where(fin3, gy, z3)
     t1, t2 = whitened_tuples(gx, gy, r, w)
     return cost_rows, [(*t1, valid), (*t2, valid)]
 
@@ -537,7 +567,7 @@ def lm_row_terms(
     tgt_idx, hw_t, pad, clamp_max=10.0, huber_delta=1.0, min_depth=1e-3,
     need_jac=True, k1_s=None, k1_t=None, k2_s=None, k2_t=None, ext=False,
     asp_s=None, asp_t=None, site=None, site_idx=None, feat=None, ph=None,
-    pw=None, ew=None,
+    pw=None, ew=None, pp_scale_t=None,
 ):  # fmt: skip
     """Residuals, IRLS weights and local Jacobians for ``m`` rows of ``P`` edges.
 
@@ -592,6 +622,8 @@ def lm_row_terms(
         ew: ``(m, P)`` per-edge weight of the Huber cost from the soft mutual
             check (:func:`lm_helpers.mutual.mutual_weights`, each row's
             source image's; ``None``: 1).
+        pp_scale_t: ``(m,)`` per-row target principal-point Jacobian scale
+            (``2^-k`` for a target pyramid level ``k``; ``None``: 1).
 
     Returns:
         ``cost_rows (m,)``, ``n_valid (m,)`` and, if ``need_jac``, ``r (m, P)``,
@@ -606,7 +638,7 @@ def lm_row_terms(
         return cost_rows, n_valid
     if extra:
         raise NotImplementedError("the feature term's Jacobian: lm_row_blocks")
-    J = _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext)
+    J = _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext, pp_scale_t)
     # A select, not a product: an invalid edge just in front of the target
     # (Z ~ 1e-7) has an infinite Jacobian, and inf * 0 = NaN would poison its
     # row's blocks (the Triton kernels skip such lanes).
@@ -619,7 +651,7 @@ def lm_row_blocks(
     tgt_idx, hw_t, pad, clamp_max=10.0, huber_delta=1.0, min_depth=1e-3,
     need_land=True, k1_s=None, k1_t=None, k2_s=None, k2_t=None, ext=False,
     asp_s=None, asp_t=None, site=None, site_idx=None, feat=None, ph=None,
-    pw=None, ew=None,
+    pw=None, ew=None, pp_scale_t=None,
 ):  # fmt: skip
     """:func:`lm_row_terms` with the normal equations reduced in place.
 
@@ -654,7 +686,7 @@ def lm_row_blocks(
     ]:
         terms = _reduce_sample(
             geom, gx_k, gy_k, r_k, w_k, ok_k, z, k_t, alpha_s, alpha_t, ext, need_land,
-            bmm=not field,
+            bmm=not field, pp_scale_t=pp_scale_t,
         )  # fmt: skip
         out = terms if out is None else [x + y for x, y in zip(out, terms, strict=True)]
     if not need_land:
@@ -663,14 +695,15 @@ def lm_row_blocks(
 
 
 def _reduce_sample(
-    geom, gx, gy, r, w, valid, z, k_t, alpha_s, alpha_t, ext, need_land, bmm=False
-):
+    geom, gx, gy, r, w, valid, z, k_t, alpha_s, alpha_t, ext, need_land, bmm=False,
+    pp_scale_t=None,
+):  # fmt: skip
     """The Gauss-Newton terms of one field sample per edge: ``Hb``, ``gb``
     and, with ``need_land``, the depth terms ``h``, ``ga``, ``V`` of
     :func:`lm_row_blocks`. ``bmm``: ``Hb`` as a batched product (the
     featuremetric stage, uncompiled) instead of the broadcast outer product.
     """
-    J = _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext)
+    J = _local_jacobian(geom, gx, gy, z, k_t, alpha_s, alpha_t, ext, pp_scale_t)
     # A select, not a product: an invalid edge just in front of the target
     # (Z ~ 1e-7) has an infinite Jacobian, and inf * 0 = NaN would poison its
     # row's blocks (the Triton kernels skip such lanes).

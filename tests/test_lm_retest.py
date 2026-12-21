@@ -540,8 +540,8 @@ def test_magnified_lenses_returns_none_with_viewgraph_path(monkeypatch):
     """With viewgraph_path the magnification limit never ran, so _magnified_lenses
     must return None instead of flagging pairs that stayed in the viewgraph."""
     cam_of = [0, 0, 0, 1, 1, 1]
-    lm = _attach_shell([(0, 3)], [], [], cam_of)
-    lm.viewgraph_pre_limit = [(NAMES[0], NAMES[3])]
+    lm = _attach_shell([(0, 1), (0, 3)], [], [], cam_of)
+    lm.viewgraph_pre_limit = [(NAMES[0], NAMES[1]), (NAMES[0], NAMES[3])]
     lm.viewgraph_max_magnification = 2.0
     lm.viewgraph_path = "pairs.txt"
 
@@ -556,4 +556,6 @@ def test_magnified_lenses_returns_none_with_viewgraph_path(monkeypatch):
         epo_lm, "pair_magnification", lambda *a, **kw: torch.tensor([3.0])
     )
     mag = lm._magnified_lenses("rows")
-    assert mag is not None and mag["lenses"] == [1] and mag["kept"] == [False]
+    assert mag is not None and mag["lenses"] == [1]
+    assert mag["kept"] == [False, False]
+    assert mag["pairs"] == [(0, 3, 2), (3, 0, 0)]

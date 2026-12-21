@@ -12,6 +12,10 @@ import logging
 import torch
 
 from epo.lm_helpers.scatter import scatter_add, scatter_plan
+from epo.triton_dev.dispatch import kernel, on_triton
+
+schur_reduce_triton = kernel("epo.triton_dev.lm_helpers.solve", "schur_reduce_triton")
+schur_back_triton = kernel("epo.triton_dev.lm_helpers.solve", "schur_back_triton")
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +182,27 @@ def solve_schur_try(H, g, land, lam, idx, floor_rel=1e-5, split=False):
     return (delta_c, *dl, check) if split else (delta_c, dl, check)
 
 
+def _schur_scatter_plans(land, n_c):
+    """Cached deterministic scatter plans for ``S_all`` and ``g_all``."""
+    plans, key = land["plans"], ("schur", n_c)
+    if key not in plans:
+        gidx = land["gidx"]
+        gis = [
+            gidx[off : off + idx.shape[0] * Db].view(idx.shape[0], Db)
+            for idx, Db, off in land["buckets"]
+        ]
+        if gis:
+            flat = [
+                (gi[:, :, None] * (n_c + 1) + gi[:, None, :]).reshape(-1) for gi in gis
+            ]
+            gflat = torch.cat([gi.reshape(-1) for gi in gis])
+            plans[key] = (scatter_plan(torch.cat(flat)), scatter_plan(gflat))
+        else:
+            empty = torch.empty(0, device=gidx.device, dtype=torch.long)
+            plans[key] = (scatter_plan(empty), scatter_plan(empty))
+    return plans[key]
+
+
 def _schur_reduce(H, g, land, lam, floor_rel, split=False):
     """The reduced camera system ``(S, g_red)`` of :func:`solve_schur`, and
     what its back-substitution needs.
@@ -192,46 +217,82 @@ def _schur_reduce(H, g, land, lam, floor_rel, split=False):
     # land there and are cut off below, with no masking in the hot loop.
     corr = torch.zeros(n_c + 1, n_c + 1, device=V.device, dtype=V.dtype)
     gcorr = torch.zeros(n_c + 1, device=V.device, dtype=V.dtype)
-    dl_own = torch.zeros_like(denom) if split else None
-    blocks, S_all, g_all = [], [], []
-    for idx, Db, off in land["buckets"]:
-        # This bucket's images: V_b (n_b, D_b, P), the global parameter of
-        # each of its rows, and each edge's damped diagonal and gradient.
-        nb = idx.shape[0]
-        Vb = V[off : off + nb * Db].view(nb, Db, P)
-        gi = gidx[off : off + nb * Db].view(nb, Db)
-        db, gl = denom[idx], land["g"][idx]
-        # Per image: V_b H_ll^-1 V_b^T (D_b x D_b) and V_b H_ll^-1 g_l (D_b),
-        # one batched GEMM each; then scattered into the camera system.
-        gd = gl / db
-        S_all.append(torch.bmm(Vb / db[:, None, :], Vb.transpose(1, 2)).reshape(-1))
-        g_all.append(torch.bmm(Vb, gd[..., None]).reshape(-1))
-        if dl_own is not None:
-            dl_own[idx] = -gd
-        blocks.append((idx, gi, Vb, db, gl))
+    live = land.get("live")
+    live_ok = live is None or (
+        live.device == V.device
+        and live.dtype in (torch.int32, torch.int64)
+        and live.is_contiguous()
+    )
+    use_triton = on_triton(
+        V,
+        when=land.get("triton", True)
+        and V.dtype == torch.float32
+        and land["h"].dtype == torch.float32
+        and land["g"].dtype == torch.float32
+        and denom.dtype == V.dtype
+        and land["h"].device == V.device
+        and land["g"].device == V.device
+        and gidx.device == V.device
+        and V.is_contiguous()
+        and land["h"].is_contiguous()
+        and land["g"].is_contiguous()
+        and denom.is_contiguous()
+        and gidx.is_contiguous()
+        and live_ok,
+    )
+    if use_triton:
+        S_cat, g_cat, dl_own = schur_reduce_triton(land, denom, split=split)
+        blocks = None
+    else:
+        dl_own = torch.zeros_like(denom) if split else None
+        blocks, S_all, g_all = [], [], []
+        for idx, Db, off in land["buckets"]:
+            # This bucket's images: V_b (n_b, D_b, P), the global parameter of
+            # each of its rows, and each edge's damped diagonal and gradient.
+            nb = idx.shape[0]
+            Vb = V[off : off + nb * Db].view(nb, Db, P)
+            gi = gidx[off : off + nb * Db].view(nb, Db)
+            db, gl = denom[idx], land["g"][idx]
+            # Per image: V_b H_ll^-1 V_b^T (D_b x D_b) and V_b H_ll^-1 g_l (D_b),
+            # one batched GEMM each; then scattered into the camera system.
+            gd = gl / db
+            S_all.append(torch.bmm(Vb / db[:, None, :], Vb.transpose(1, 2)).reshape(-1))
+            g_all.append(torch.bmm(Vb, gd[..., None]).reshape(-1))
+            if dl_own is not None:
+                dl_own[idx] = -gd
+            blocks.append((idx, gi, Vb, db, gl))
+        S_cat = (
+            torch.cat(S_all)
+            if S_all
+            else torch.empty(0, device=V.device, dtype=V.dtype)
+        )
+        g_cat = (
+            torch.cat(g_all)
+            if g_all
+            else torch.empty(0, device=V.device, dtype=V.dtype)
+        )
     # One scatter for all buckets, through plans cached with the layout
     # (lm_helpers.scatter): deterministic, unlike index_add_'s atomics.
-    plans, key = land["plans"], ("schur", n_c)
-    if key not in plans:
-        gis = [b[1] for b in blocks]
-        flat = [(gi[:, :, None] * (n_c + 1) + gi[:, None, :]).reshape(-1) for gi in gis]
-        gflat = torch.cat([gi.reshape(-1) for gi in gis])
-        plans[key] = (scatter_plan(torch.cat(flat)), scatter_plan(gflat))
-    scatter_add(corr.view(-1), plans[key][0], torch.cat(S_all) * vs**2)
-    scatter_add(gcorr, plans[key][1], torch.cat(g_all) * vs)
+    p_s, p_g = _schur_scatter_plans(land, n_c)
+    if S_cat.numel():
+        scatter_add(corr.view(-1), p_s, S_cat * vs**2)
+        scatter_add(gcorr, p_g, g_cat * vs)
     # Reduced camera system: S = H_cc - V H_ll^-1 V^T, symmetrised against
     # the fp32 round-off. Damped like the full system: the
     # Marquardt term uses the diagonal of the un-reduced H_cc.
     S = H - corr[:n_c, :n_c].double()
     S = 0.5 * (S + S.T)
     g_red = g - gcorr[:n_c].double()
-    return S, g_red, (blocks, denom, vs, V, dl_own)
+    return S, g_red, (blocks, denom, vs, V, dl_own, land if use_triton else None)
 
 
-def _schur_back(delta_c, blocks, denom, vs, V, dl_own=None):
+def _schur_back(delta_c, blocks, denom, vs, V, dl_own=None, land=None):
     """Back-substitution of :func:`solve_schur`, edge by edge:
     ``dl = -H_ll^-1 (g_l + V^T dc)`` (plus ``dl_own`` when supplied).
     """
+    if land is not None:
+        delta_l = schur_back_triton(delta_c, land, denom)
+        return (delta_l, dl_own) if dl_own is not None else delta_l
     # The trailing zero is the dummy parameter's step.
     dc = torch.cat([delta_c.to(V.dtype), delta_c.new_zeros(1, dtype=V.dtype)])
     delta_l = torch.zeros_like(denom)  # frozen depths stay put

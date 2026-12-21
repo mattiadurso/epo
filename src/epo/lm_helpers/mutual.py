@@ -116,7 +116,28 @@ def _vote_sums(
     tot = torch.zeros(pad.shape, device=pad.device)
     M = rows["src"].shape[0]
     w = rows.get("w")  # a down-weighted pair votes with its cost weight
-    for s0 in range(0, M, chunk):
+    src_all = rows["src"]
+    try:
+        src_ver = src_all._version
+    except RuntimeError:
+        src_ver = None
+    plan_key = (chunk, M)
+    plans_cache = rows.setdefault("mutual_plans", {})
+    cached = plans_cache.get(plan_key)
+    if (
+        src_ver is not None
+        and cached is not None
+        and cached[0] is src_all
+        and cached[1] == src_ver
+    ):
+        chunk_plans = cached[2]
+    else:
+        chunk_plans = [
+            scatter_plan(src_all[s0 : min(s0 + chunk, M)]) for s0 in range(0, M, chunk)
+        ]
+        if src_ver is not None:
+            plans_cache[plan_key] = (src_all, src_ver, chunk_plans)
+    for ci, s0 in enumerate(range(0, M, chunk)):
         sl = slice(s0, min(s0 + chunk, M))
         bad, ok = votes(params, geo, rows, sl, R, t, ctx)
         bad, ok = bad.float(), ok.float()
@@ -126,7 +147,7 @@ def _vote_sums(
         # Planned scatter, not index_add_: its float atomics summed the
         # weighted votes in a run-dependent order, and the >= 0.5 vote flips
         # on last-bit differences -> EPO-LM's only run-to-run variation.
-        plan = scatter_plan(rows["src"][sl])
+        plan = chunk_plans[ci]
         scatter_add(fail, plan, bad)
         scatter_add(tot, plan, ok)
     return fail, tot, pad

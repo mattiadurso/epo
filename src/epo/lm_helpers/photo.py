@@ -218,7 +218,7 @@ def photo_shifts(
             kw.pop(k, None)
         return photo_shifts_triton(
             *targs, ctx["prof"], ctx["pok"], ctx["grey"], site, out, clamp_max,
-            min_depth, ctx["cfg"], wout=wout, **kw,
+            min_depth, ctx["cfg"], wout=wout, order=rows.get("torder"), **kw,
         )  # fmt: skip
     out.zero_()
     if wout is not None:

@@ -285,7 +285,10 @@ def reload_inputs(epo, images_size, prefetched=None):
     Raises:
         ValueError: If ``epo`` was built from in-memory feed-forward data.
     """
-    if getattr(epo, "image_path_list", None) is None:
+    fine_loader = getattr(epo, "_fine_loader", None)
+    if prefetched is None and fine_loader is not None:
+        prefetched = fine_loader(epo, images_size)
+    if prefetched is None and getattr(epo, "image_path_list", None) is None:
         raise ValueError("fine_size reloads from disk: not for feed-forward data")
     sx0, sy0, _, _ = epo._camera_geometry()
     cam = {n: d["cam_id"] for n, d in epo.images.items()}

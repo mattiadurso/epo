@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 # ===========================================================================
 # Fused 2D-to-2D reprojection kernel (viewgraph filter)
@@ -38,6 +39,8 @@ def _reproject_2D_2D_kernel(
     K1_ptr,
     P1_ptr,
     XY_OUT_ptr,
+    DIDX_ptr,
+    DDIV_ptr,
     B,
     N,
     H,
@@ -53,6 +56,8 @@ def _reproject_2D_2D_kernel(
     s_xyout_b,
     s_xyout_n,
     BLOCK_N: tl.constexpr,
+    HAS_DIDX: tl.constexpr,
+    HAS_DDIV: tl.constexpr,
 ):
     """Fused img0 → img1 reprojection.
 
@@ -80,11 +85,14 @@ def _reproject_2D_2D_kernel(
     v0_idx = tl.floor(v0 + 0.5).to(tl.int32)
     u0_idx = tl.minimum(tl.maximum(u0_idx, 0), W - 1)
     v0_idx = tl.minimum(tl.maximum(v0_idx, 0), H - 1)
+    d_b = tl.load(DIDX_ptr + pid_b).to(tl.int64) if HAS_DIDX else pid_b.to(tl.int64)
     depth = tl.load(
-        DEPTH_ptr + pid_b * s_depth_b + v0_idx * s_depth_h + u0_idx,
+        DEPTH_ptr + d_b * s_depth_b + v0_idx * s_depth_h + u0_idx,
         mask=valid,
         other=0.0,
     )
+    if HAS_DDIV:
+        depth = libdevice.div_rn(depth, tl.load(DDIV_ptr + pid_b))
     depth_finite = depth == depth
     valid = valid & depth_finite
 
@@ -163,6 +171,8 @@ def reproject_2D_2D_triton(
     P1: torch.Tensor,
     K0: torch.Tensor,
     K1: torch.Tensor,
+    depth_indices: torch.Tensor | None = None,
+    depth_div: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused img0 → img1 reprojection used by the viewgraph filter.
 
@@ -177,6 +187,8 @@ def reproject_2D_2D_triton(
         P1: (B, 4, 4) world-to-cam extrinsics for the target view.
         K0: (B, 3, 3) source intrinsics.
         K1: (B, 3, 3) target intrinsics.
+        depth_indices: Optional (B,) indices into ``depthmap0``.
+        depth_div: Optional (B,) per-pair depth divisors.
 
     Returns:
         (B, N, 2) projected pixel coordinates in img1. Invalid points emit
@@ -196,6 +208,23 @@ def reproject_2D_2D_triton(
     P1_c = P1.contiguous()
 
     xy_out = torch.empty((B, N, 2), device=xy0.device, dtype=xy0.dtype)
+    has_didx = depth_indices is not None
+    has_ddiv = depth_div is not None
+    if has_didx:
+        assert (
+            depth_indices.dim() == 1
+            and depth_indices.shape[0] == B
+            and depth_indices.device == xy0.device
+            and not depth_indices.is_floating_point()
+        ), f"Invalid depth_indices: {depth_indices.shape}, {depth_indices.dtype}"
+    if has_ddiv:
+        assert (
+            depth_div.dim() == 1
+            and depth_div.shape[0] == B
+            and depth_div.device == xy0.device
+        ), f"Invalid depth_div: {depth_div.shape}"
+    didx_c = depth_indices.contiguous() if has_didx else xy0_c
+    ddiv_c = depth_div.to(depth_c.dtype).contiguous() if has_ddiv else xy0_c
 
     BLOCK_N = 256
     grid = (triton.cdiv(N, BLOCK_N), B)
@@ -208,6 +237,8 @@ def reproject_2D_2D_triton(
             K1_c,
             P1_c,
             xy_out,
+            didx_c,
+            ddiv_c,
             B,
             N,
             H,
@@ -223,6 +254,8 @@ def reproject_2D_2D_triton(
             xy_out.stride(0),
             xy_out.stride(1),
             BLOCK_N=BLOCK_N,
+            HAS_DIDX=has_didx,
+            HAS_DDIV=has_ddiv,
             num_warps=4,
             num_stages=4,
         )

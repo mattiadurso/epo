@@ -249,12 +249,12 @@ def _stage_mock(end_accepted):
     hs = [torch.tensor([[1.0, 2.0, 0.0]]), torch.tensor([[3.0, 4.0, 0.0]])]
     built = []
 
-    def jacobian(params, landmarks, row_cost, cost_kw, reads=None):
+    def jacobian(params, landmarks, row_cost, cost_kw, reads=None, scale_only=False):
         if not landmarks:
             return torch.tensor(2.0), None, None, None
         h = hs[0] if not built else hs[1]
         built.append(h)
-        return torch.tensor(1.0), None, None, {"h": h}
+        return torch.tensor(1.0), None, None, {"h": h, "V": None}
 
     def lm_step(st, active, depth_active, cost_kw, opts):
         if not depth_active or end_accepted:
@@ -263,7 +263,7 @@ def _stage_mock(end_accepted):
         st["lam"] = 1e9
         return False, 0.0
 
-    def refresh(st, phase, build, switch, kw):
+    def refresh(st, phase, build, switch, kw, keep_h=False):
         if build:
             st["cost"], st["H"], st["g"], st["land"] = jacobian(
                 st["params"], phase == 1 or switch, None, kw
