@@ -24,8 +24,8 @@ The images enter the network through the shared loader
 - poses camera-to-world in OpenCV axes, inverted here to world-to-camera;
   pinhole intrinsics with the principal point at the frame centre
   (``CENTRED_PRINCIPAL_POINT = True``);
-- on CUDA, patches ``model.aggregator`` with VGGT-Omega's fused blocks and
-  SageAttention (:func:`_use_fused_blocks`, :func:`_use_sage_attention`).
+- runs LoopMap's own native inference unmodified (pure input feeding and
+  output conversion/saving).
 
 LoopMap has no confidence head: ``depth_conf`` is ``None`` (omitted from
 ``depths.pth`` and ``ff_data`` so downstream dense refitting and confidence
@@ -50,12 +50,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from loopmap import LoopMapper  # noqa: E402
 
-from epo.triton_dev.dispatch import on_triton  # noqa: E402
 from epo.wrapper.base_wrapper import BaseWrapper  # noqa: E402
-from epo.wrapper.vggt_omega_wrapper import (  # noqa: E402
-    _use_fused_blocks,
-    _use_sage_attention,
-)
 
 
 class LoopMapWrapper(BaseWrapper):
@@ -79,7 +74,6 @@ class LoopMapWrapper(BaseWrapper):
         long_side: int = 512,
         adaptive: bool = True,
         framing: str = "auto",
-        use_fused: bool = True,
     ):
         """Initialize the LoopMap wrapper.
 
@@ -95,8 +89,6 @@ class LoopMapWrapper(BaseWrapper):
             adaptive: Upstream adaptive stopping; ``False`` runs exactly
                 ``max_steps`` passes.
             framing: ``"auto"``, ``"square"``, or ``"aspect"``.
-            use_fused: If True (default), patch ``model.aggregator`` with
-                VGGT-Omega's fused blocks / SageAttention on CUDA.
         """
         self.model_path = model_path
         self.seed = seed
@@ -106,7 +98,6 @@ class LoopMapWrapper(BaseWrapper):
         self.ASPECT_LONG_SIDE = long_side
         self.SQUARE_SIDE = long_side
         self.adaptive = adaptive
-        self.use_fused = use_fused
         self._set_framing(framing)
 
         self.device = torch.device(
@@ -122,17 +113,8 @@ class LoopMapWrapper(BaseWrapper):
         """Load LoopMap from a checkpoint file, a local directory or a repo id."""
         self._announce_weights(model_path)
         if os.path.isfile(model_path):
-            mapper = LoopMapper.from_checkpoint(model_path, device=self.device)
-        else:
-            mapper = LoopMapper.from_pretrained(model_path, device=self.device)
-        if self.use_fused and self.device.type == "cuda":
-            if on_triton(torch.empty(0, device=self.device)):
-                _use_fused_blocks(
-                    mapper.model, sage=True, layers_pkg="loopmap.models.layers"
-                )
-            else:
-                _use_sage_attention(mapper.model.aggregator)
-        return mapper
+            return LoopMapper.from_checkpoint(model_path, device=self.device)
+        return LoopMapper.from_pretrained(model_path, device=self.device)
 
     def _run_model(self, images: torch.Tensor) -> dict:
         """Run LoopMap on a ``(N, 3, H, W)`` tensor; numpy outputs on the canvas."""

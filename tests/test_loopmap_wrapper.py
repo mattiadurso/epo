@@ -95,3 +95,24 @@ def test_loopmap_depths_survive_dense_refit_export(wrapper, scene, tmp_path):
     }
     out = refit_depth_maps([item], "field")[0]
     assert int(out.count_nonzero()) == h * w
+
+
+def test_load_model_keeps_native_loopmap_unmodified(monkeypatch):
+    """LoopMapWrapper must not patch LoopMapper with VGGT-Omega attention/blocks."""
+    import epo.wrapper.loopmap_wrapper as lw
+
+    sentinel = object()
+    calls = []
+
+    class _FakeLoopMapper:
+        @staticmethod
+        def from_pretrained(model_path, device=None):
+            calls.append((model_path, device))
+            return sentinel
+
+    monkeypatch.setattr(lw, "LoopMapper", _FakeLoopMapper)
+    w = object.__new__(LoopMapWrapper)
+    w.device = torch.device("cpu")
+    loaded = w._load_model("facebook/loopmap")
+    assert loaded is sentinel
+    assert calls == [("facebook/loopmap", torch.device("cpu"))]
