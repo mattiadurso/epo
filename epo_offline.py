@@ -301,7 +301,8 @@ def run_large(args, cap):
     section(f"EPO-LM, large scene: {len(keys)} images, one pass fits {cap}")
     t0 = time.time()
     sfm = chunks.ChunkedSfM(
-        VGGTOmegaChunker(cuda_id=args.cuda_id), args.images_path, work,
+        VGGTOmegaChunker(cuda_id=args.cuda_id, default_inference="triton_fast"),
+        args.images_path, work,
         f"cuda:{args.cuda_id}", capacity=min(args.chunk, cap),
         round_capacity=args.window, log=lambda m: print(m, flush=True),
     )  # fmt: skip

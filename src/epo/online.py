@@ -17,6 +17,7 @@ One pass over the sequence (``EPOOnline.run``):
 Everything stays in memory. ``epo_online.py`` runs it on a folder of frames.
 """
 
+import contextlib
 import gc
 import os
 import threading
@@ -244,6 +245,46 @@ def select_keyframes(paths: list[str], min_disparity: float = 25.0, last: int = 
 # ----------------------------------------------------------------------------
 # VGGT-Omega on one batch of images
 # ----------------------------------------------------------------------------
+@contextlib.contextmanager
+def _vggt_cuda_flags(device: torch.device):
+    """Isolate CUDA VGGT forward passes from EPO-LM's global cuDNN/TF32 flags.
+
+    Mirrors :func:`epo.chunks.exact` (used around VGGT-Omega in relocalisation):
+    forces ``cudnn.benchmark = False`` and ``cuda.matmul.allow_tf32 = False`` on
+    CUDA so ``MiscModule.fix_seed``'s process-wide ``set_float32_matmul_precision("high")``
+    never leaks TF32 into VGGT's camera/depth heads across windows or scenes,
+    restoring both flags on exit. No-op off CUDA.
+    """
+    if device.type != "cuda":
+        yield
+        return
+    bench = torch.backends.cudnn.benchmark
+    try:
+        torch.backends.cudnn.benchmark = False
+        was_tf32 = torch.backends.cuda.matmul.allow_tf32
+        if not was_tf32:
+            yield
+        else:
+            try:
+                agg = torch.get_float32_matmul_precision()
+            except RuntimeError:
+                agg = None
+            if agg == "medium":
+                try:
+                    torch.set_float32_matmul_precision("highest")
+                    yield
+                finally:
+                    torch.set_float32_matmul_precision("medium")
+            else:
+                try:
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    yield
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = was_tf32
+    finally:
+        torch.backends.cudnn.benchmark = bench
+
+
 class VGGTOmegaChunker:
     """Run VGGT-Omega on a list of images and return EPO's ff_data dict, on the network's own frame."""
 
@@ -253,12 +294,19 @@ class VGGTOmegaChunker:
         cuda_id: int = 0,
         resolution: int = VGGT_OMEGA_RESOLUTION,
         image_cache: int = 0,
+        default_inference: str = "triton",
     ):
+        # Online SLAM runs 16-frame windows (~10k tokens, below the block-sparse
+        # threshold), where exact FlashAttention ("triton") avoids INT8 quantization
+        # drift on long outdoor trajectories without slowing down SLAM. Large offline
+        # chunked runs (100-frame chunks, above the sparse threshold) pass
+        # default_inference="triton_fast". VGGT_INFERENCE=torch|triton|triton_fast
+        # always takes precedence when set.
         if "VGGT_ATTENTION" in os.environ:
             raise ValueError(
                 "VGGT_ATTENTION was replaced by VGGT_INFERENCE (torch, triton or triton_fast)"
             )
-        self.inference = os.environ.get("VGGT_INFERENCE", "triton_fast")
+        self.inference = os.environ.get("VGGT_INFERENCE", default_inference)
         self.wrapper = VGGTOmegaWrapper(
             model_path or VGGT_OMEGA_WEIGHTS,
             cuda_id=cuda_id,
@@ -425,18 +473,13 @@ class VGGTOmegaChunker:
             mode="bilinear",
             align_corners=False,
         )
-        # EPO's setup turns cudnn.benchmark on for the whole process at every EPO-LM construction; under benchmark cuDNN
-        # times its algorithms on the first call of each new input shape, so VGGT's output would depend on whether a solve
-        # ran before. VGGT always runs on cuDNN's fixed heuristics; the caller's setting is restored afterwards.
-        bench = torch.backends.cudnn.benchmark
-        torch.backends.cudnn.benchmark = False
         try:
-            from epo.wrapper.sparse_attention import frames
+            with _vggt_cuda_flags(w.device):
+                from epo.wrapper.sparse_attention import frames
 
-            with frames(len(images_resized)):
-                preds = w._run_model(images_resized)
+                with frames(len(images_resized)):
+                    preds = w._run_model(images_resized)
         finally:
-            torch.backends.cudnn.benchmark = bench
             del images_resized
         cls = self.cls_hook.last
         self.last_cls = (

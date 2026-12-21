@@ -6,6 +6,7 @@ exit 0 and the usual line. No model and no GPU: the records are written by hand,
 """
 
 import bz2
+import contextlib
 import gzip
 import os
 import sys
@@ -425,3 +426,207 @@ def test_main_refuses_non_timestamp_folder_with_tum_gt_before_loading_model(
     monkeypatch.setattr(sys, "argv", argv)
     with pytest.raises(SystemExit, match="got 0 across 0 frames"):
         epo_online.main()
+
+
+def test_vggt_chunker_inference_defaults_and_env_overrides(monkeypatch):
+    """Online default is ``triton``; callers may set ``default_inference``; ``VGGT_INFERENCE`` wins."""
+    from epo import online
+
+    seen = []
+
+    class FakeWrapper:
+        def __init__(self, model_path, cuda_id=0, inference=None):
+            seen.append(inference)
+            self.model = None
+            self.vggt_fixed_resolution = 0
+
+    monkeypatch.setattr(online, "VGGTOmegaWrapper", FakeWrapper)
+    monkeypatch.setattr(online, "CLSHook", lambda model: SimpleNamespace(last=None))
+    monkeypatch.delenv("VGGT_ATTENTION", raising=False)
+    monkeypatch.delenv("VGGT_INFERENCE", raising=False)
+
+    assert (
+        online.VGGTOmegaChunker(model_path="dummy.pt", cuda_id=0).inference == "triton"
+    )
+    assert (
+        online.VGGTOmegaChunker(
+            model_path="dummy.pt", cuda_id=0, default_inference="triton_fast"
+        ).inference
+        == "triton_fast"
+    )
+
+    monkeypatch.setenv("VGGT_INFERENCE", "triton_fast")
+    assert (
+        online.VGGTOmegaChunker(model_path="dummy.pt", cuda_id=0).inference
+        == "triton_fast"
+    )
+
+    monkeypatch.setenv("VGGT_INFERENCE", "torch")
+    assert (
+        online.VGGTOmegaChunker(
+            model_path="dummy.pt", cuda_id=0, default_inference="triton_fast"
+        ).inference
+        == "torch"
+    )
+    assert seen == ["triton", "triton_fast", "triton_fast", "torch"]
+
+    monkeypatch.setenv("VGGT_ATTENTION", "triton")
+    with pytest.raises(
+        ValueError, match="VGGT_ATTENTION was replaced by VGGT_INFERENCE"
+    ):
+        online.VGGTOmegaChunker(model_path="dummy.pt", cuda_id=0)
+
+
+def test_offline_run_large_keeps_triton_fast_default(monkeypatch, tmp_path):
+    """Offline large-scene chunking keeps ``default_inference='triton_fast'``."""
+    import epo_offline
+
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    (img_dir / "a.png").touch()
+    got_kwargs = {}
+
+    class StopEarly(Exception):
+        pass
+
+    def fake_chunker(**kwargs):
+        got_kwargs.update(kwargs)
+        raise StopEarly
+
+    monkeypatch.setattr("epo.online.VGGTOmegaChunker", fake_chunker)
+    monkeypatch.setattr(epo_offline.chunks, "check_image_shapes", lambda paths: None)
+    args = SimpleNamespace(
+        images_path=str(img_dir),
+        output_path=str(tmp_path / "out"),
+        cuda_id=0,
+        chunk=100,
+        window=16,
+    )
+    with pytest.raises(StopEarly):
+        epo_offline.run_large(args, cap=100)
+    assert got_kwargs == {"cuda_id": 0, "default_inference": "triton_fast"}
+
+
+def test_vggt_cuda_flags_isolates_cuda_and_preserves_caller_state(monkeypatch):
+    """``_vggt_cuda_flags`` enforces IEEE CUDA matmul + ``benchmark=False`` on CUDA only."""
+    import torch
+
+    from epo import chunks, online
+
+    prev_bench = torch.backends.cudnn.benchmark
+    prev_prec = torch.get_float32_matmul_precision()
+    cuda_dev = torch.device("cuda", 0)
+    try:
+        # 1. Non-CUDA device: complete no-op.
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        with online._vggt_cuda_flags(torch.device("cpu")):
+            assert torch.backends.cudnn.benchmark is True
+            assert torch.backends.cuda.matmul.allow_tf32 is True
+
+        # 2. CUDA device across both benchmark and precision states, including nested chunks.exact.
+        for bench_init in (False, True):
+            for mode in ("highest", "high", "medium"):
+                torch.backends.cudnn.benchmark = bench_init
+                torch.set_float32_matmul_precision(mode)
+                with online._vggt_cuda_flags(cuda_dev):
+                    assert torch.backends.cudnn.benchmark is False
+                    assert torch.backends.cuda.matmul.allow_tf32 is False
+                    assert (
+                        chunks.exact(lambda: torch.backends.cuda.matmul.allow_tf32)()
+                        is False
+                    )
+                assert torch.backends.cudnn.benchmark is bench_init
+                assert torch.get_float32_matmul_precision() == mode
+                assert torch.backends.cuda.matmul.allow_tf32 is (mode != "highest")
+
+        # 3. Legacy allow_tf32 states also restore cleanly.
+        for tf32_init in (False, True):
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = tf32_init
+            with online._vggt_cuda_flags(cuda_dev):
+                assert torch.backends.cudnn.benchmark is False
+                assert torch.backends.cuda.matmul.allow_tf32 is False
+            assert torch.backends.cudnn.benchmark is True
+            assert torch.backends.cuda.matmul.allow_tf32 is tf32_init
+
+        # 4. Exception inside body restores both flags.
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+        with pytest.raises(RuntimeError, match="boom"):
+            with online._vggt_cuda_flags(cuda_dev):
+                assert torch.backends.cudnn.benchmark is False
+                assert torch.backends.cuda.matmul.allow_tf32 is False
+                raise RuntimeError("boom")
+        assert torch.backends.cudnn.benchmark is True
+        assert torch.backends.cuda.matmul.allow_tf32 is True
+        assert torch.get_float32_matmul_precision() == "high"
+
+        # 5. Exception during allow_tf32 setup still restores cudnn.benchmark.
+        class FailingMatmul:
+            @property
+            def allow_tf32(self):
+                return True
+
+            @allow_tf32.setter
+            def allow_tf32(self, _value):
+                raise RuntimeError("setter failed")
+
+        torch.backends.cudnn.benchmark = True
+        monkeypatch.setattr(torch.backends.cuda, "matmul", FailingMatmul())
+        with pytest.raises(RuntimeError, match="setter failed"):
+            with online._vggt_cuda_flags(cuda_dev):
+                pass
+        assert torch.backends.cudnn.benchmark is True
+    finally:
+        monkeypatch.undo()
+        torch.backends.cudnn.benchmark = prev_bench
+        torch.set_float32_matmul_precision(prev_prec)
+
+
+def test_vggt_chunker_call_uses_cuda_flag_guard(monkeypatch):
+    """``VGGTOmegaChunker.__call__`` wraps ``_run_model`` in ``_vggt_cuda_flags(w.device)``."""
+    import torch
+
+    from epo import online
+
+    events = []
+
+    @contextlib.contextmanager
+    def fake_flags(dev):
+        events.append(("enter", dev))
+        try:
+            yield
+        finally:
+            events.append(("exit", dev))
+
+    class FakeWrapper:
+        device = torch.device("cpu")
+        vggt_fixed_resolution = 16
+
+        def _run_model(self, images_resized):
+            events.append(("run", images_resized.shape))
+            return {"ok": True}
+
+    monkeypatch.setattr(online, "_vggt_cuda_flags", fake_flags)
+    chunker = online.VGGTOmegaChunker.__new__(online.VGGTOmegaChunker)
+    chunker.wrapper = FakeWrapper()
+    chunker.image_cache = 0
+    chunker.cls_hook = SimpleNamespace(last=None)
+    chunker.last_cls = {}
+    chunker._load_square = lambda paths: (
+        torch.zeros((1, 3, 16, 16)),
+        torch.tensor([[0.0, 0.0, 16.0, 16.0, 16.0, 16.0]]),
+    )
+    chunker._build_letterbox_ff = lambda preds, coords, keys, paths: {
+        "preds": preds,
+        "keys": keys,
+    }
+
+    out = chunker(["frame0.png"], ["0/frame0.png"])
+    assert out == {"preds": {"ok": True}, "keys": ["0/frame0.png"]}
+    assert events == [
+        ("enter", torch.device("cpu")),
+        ("run", torch.Size([1, 3, 16, 16])),
+        ("exit", torch.device("cpu")),
+    ]
