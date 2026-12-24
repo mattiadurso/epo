@@ -18,6 +18,13 @@ The Software is provided only as a source.
 
 In case of using the Software for a publication or other results obtained through the use of the Software, user should cite the Software as follows:
 
+@misc{durso2026revisited,
+  title     = {Edge-based Pose Optimization for 3D Foundation Models Revisited},
+  author    = {Mattia D'Urso and Leonardo Monchieri and Francesco Di Sario and Linfei Pan and
+               Daniel Barath and Marc Pollefeys and Friedrich Fraundorfer},
+  year      = {2026},
+}
+
 @inproceedings{durso2026epo,
   title     = {Boosting 3D Foundation Models with Edge-Based Pose Optimization},
   author    = {Mattia D'Urso and Christian Sormann and Mattia Rossi and Friedrich Fraundorfer},
