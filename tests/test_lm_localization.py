@@ -44,7 +44,7 @@ def _shell(image_cam=(0, 0, 0, 0, 0, 0, 1, 1)):
     lm._intr_act = dict.fromkeys(("f", "k1", "k2", "cx", "cy"), False)
     lm._intr_act["f"] = True
     lm.depth_mode = "pixel"
-    lm._pair_w = None  # no top-up pairs
+    lm._pair_w = None  # every pair weighs 1
     lm._fixed_poses = False  # forward's fixed_poses
     lm.set_fixed_images(None)
     return lm
@@ -207,7 +207,7 @@ def _scene(viewgraph=()):
     lm.dtype = torch.float32
     lm.verbose = False
     lm.min_points = 50
-    lm._pair_w = None  # no top-up pairs
+    lm._pair_w, lm._pair_counts = None, {}  # every pair weighs 1
     lm.image_id_map = {n: i for i, n in enumerate(names)}
 
     P = torch.eye(4).repeat(len(names), 1, 1)

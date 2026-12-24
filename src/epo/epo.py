@@ -51,10 +51,10 @@ from epo.helpers.load import (
 )
 from epo.helpers.reconstruction import closest_to_identity
 from epo.helpers.reprojection import (
-    bridge_components,
     filter_viewgraph_by_reprojection_batched,
     grid_sample_nan,
     limit_cross_camera_magnification,
+    pair_weights,
     project_and_sample_logic,
     unproject_2D_to_world,
 )
@@ -211,14 +211,14 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             front of the target camera on the forward trip and of the source
             camera on the return trip (default ``False``: a pair seen from
             behind can pass).
-        viewgraph_bridge: Join the filtered viewgraph's connected components
-            with this many of their best rejected pairs per join
-            (``helpers.reprojection.bridge_components``); 0 (default) keeps
-            the components apart.
+        viewgraph_trees: Also keep the weaker pairs that count fully because
+            few better pairs link their images, by this many spanning trees
+            (``helpers.reprojection.pair_weights``); 0 (default) keeps only the
+            pairs with ``min_points`` inliers.
         viewgraph_max_magnification: Drop the pairs of two different cameras
             whose views differ by more than this factor in scale
-            (``helpers.reprojection.limit_cross_camera_magnification``),
-            after bridging; ``None`` (default) keeps them.
+            (``helpers.reprojection.limit_cross_camera_magnification``);
+            ``None`` (default) keeps them.
         run_mode: ``"inference"`` (default) or ``"debug"`` (deterministic +
             extra logging).
     """
@@ -278,7 +278,7 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         reprojection_error=3,
         viewgraph_two_way=None,
         viewgraph_scale_tolerant=False,
-        viewgraph_bridge=0,
+        viewgraph_trees=0,
         viewgraph_cheirality=False,
         viewgraph_max_magnification=None,
         run_mode="inference",  # or "debug" for deterministic results and more logging
@@ -359,7 +359,7 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         self.reprojection_error = reprojection_error
         self.viewgraph_two_way = viewgraph_two_way
         self.viewgraph_scale_tolerant = viewgraph_scale_tolerant
-        self.viewgraph_bridge = viewgraph_bridge
+        self.viewgraph_trees = viewgraph_trees
         self.viewgraph_cheirality = viewgraph_cheirality
         self.viewgraph_max_magnification = viewgraph_max_magnification
         self.mlp_hidden_dim = mlp_hidden_dim
@@ -2273,13 +2273,14 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             )
 
         self.bridge_pairs = set()
-        if self.viewgraph_bridge and self.viewgraph_path is None:
-            n_before = len(self.viewgraph)
-            self.viewgraph = bridge_components(
-                self.viewgraph, self.valid_points_per_pair, list(self.images),
-                k=self.viewgraph_bridge,
-            )  # fmt: skip
-            self.bridge_pairs = {tuple(sorted(p)) for p in self.viewgraph[n_before:]}
+        if self.viewgraph_trees and self.viewgraph_path is None:
+            weights = pair_weights(
+                self.valid_points_per_pair, min_points, self.viewgraph_trees
+            )
+            links = {p for p, w in weights.items() if w == 1}
+            links = sorted(links - set(self.viewgraph))
+            self.viewgraph += links
+            self.bridge_pairs = {tuple(sorted(p)) for p in links}
         # The pairs before the magnification limit (EPOLM's magnified_attach
         # needs the pairs the limit drops).
         self.viewgraph_pre_limit = list(self.viewgraph)

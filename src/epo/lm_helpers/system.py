@@ -102,8 +102,9 @@ def lm_system(
             records the residual norms (``feat["record"]``) takes the torch
             chain.
         rows: output of :func:`lm_helpers.rows.build_rows`, optionally with
-            ``w`` (``(M,)``), each row's pair weight (``EPOLM``'s degree
-            top-up), which scales the row's cost and IRLS weights.
+            ``w`` (``(M,)``), each row's pair weight
+            (``EPOLM.retest_pairs``), which scales the row's cost and IRLS
+            weights.
         n_params: size of the dense system: ``8N + 5C`` with per-image
             depth, ``6N + 5C`` (cameras only) with per-pixel depth.
         num_pairs: number of viewgraph pairs (cost normaliser, as EPO); the

@@ -74,6 +74,7 @@ import os
 import time
 from collections.abc import Mapping
 from functools import wraps
+from itertools import combinations
 from types import MappingProxyType
 
 import torch
@@ -84,11 +85,12 @@ from epo.extractors.canny import CannyEdgeDetector
 from epo.helpers.load import load_and_preprocess_images
 from epo.helpers.reprojection import (
     component_sizes,
+    components,
     filter_pairs_by_forward_projection,
     filter_viewgraph_by_reprojection_batched,
     limit_cross_camera_magnification,
     pair_magnification,
-    top_up_low_degree,
+    pair_weights,
 )
 from epo.lm_helpers.dense_features import (
     dense_feature_maps,
@@ -229,7 +231,7 @@ _LOCALIZATION_SOLVER = {
 _GATE_DEFAULTS = {
     "viewgraph_two_way": "cross",
     "viewgraph_scale_tolerant": True,
-    "viewgraph_bridge": 10,
+    "viewgraph_trees": 10,
     "viewgraph_cheirality": True,
     "viewgraph_max_magnification": 2.0,
 }
@@ -308,23 +310,9 @@ FEATURE_STAGE = MappingProxyType(
         "corners": FEATURE_CORNERS_DEFAULTS,
     }  # fmt: skip
 )
-# viewgraph_top_up default (helpers.reprojection.top_up_low_degree): images
-# with fewer than 10 pairs take rejected pairs from 400 round-trip inliers
-# on, down-weighted (VGGT-Omega, 62 affected scenes, 3 seeds: AUC@1/3/5 TT
-# +1.5/+1.8/+1.1, TerraSky3D +0.3/+0.6/+0.9, ScanNet++ +0.3/+0.1/+0.1, ETH3D
-# 0/+0.2/+0.2, others 0; floor 300 lost on ETH3D meadow, 500 fell short of
-# 400). Read-only.
-TOP_UP = MappingProxyType({"min_degree": 10, "min_count": 400})
-# forward()'s top_up_at re-test (EPOLM._regate_add): every missing pair
-# (min_degree exceeds any image's degree) is tested again at the refined
-# cameras; strong ones (min_points round-trip inliers) join at weight 1, those
-# from min_count on join down-weighted as in the degree top-up, and
-# down-weighted pairs already in the list go to weight 1 once they test
-# strong. Read-only.
-RETEST = MappingProxyType({"min_degree": 100000, "min_count": 400, "promote": True})
-# The points top_up_at / regate["at"] name: "warm" (at the top of the solve,
-# after any warm start) and "last" (after the clamp_max[-1] stage, before the
-# fine stage).
+# The points forward()'s top_up_at names, where the pairs are counted again
+# (EPOLM.retest_pairs): "warm" (at the top of the solve, after any warm start)
+# and "last" (after the clamp_max[-1] stage, before the fine stage).
 RETEST_POINTS = ("warm", "last")
 TOP_UP_AT = ("warm", "last")
 # EPOLM._block_boost: boost the edge-poor cut camera of opposite-facing blocks.
@@ -690,18 +678,15 @@ def _drop_small_components(before, new, thin):
     return [p for p in new if size[p[0]] >= 3], [p for p in thin if size[p[0]] >= 3]
 
 
-def _retest_plan(regate, top_up_at, mapping):
-    """:meth:`EPOLM.forward`'s re-test: the config (``regate``, else
-    :data:`RETEST` at the ``top_up_at`` points) and the points it runs at,
-    none outside a mapping run. An unknown point name raises ``ValueError``.
+def _retest_points(top_up_at, mapping):
+    """The points :meth:`EPOLM.forward` counts the pairs again at, none outside a
+    mapping run. An unknown name raises ``ValueError``.
     """
-    if regate is None and top_up_at:
-        regate = {**RETEST, "at": top_up_at}
-    at = tuple(regate.get("at", ("last",))) if regate else ()
+    at = tuple(top_up_at or ())
     bad = [a for a in at if a not in RETEST_POINTS]
     if bad:
         raise ValueError(f"re-test points must be among {RETEST_POINTS}, got {bad}")
-    return regate, set(at) if mapping else set()
+    return set(at) if mapping else set()
 
 
 def _top_neighbors(pairs, counts, k):
@@ -826,7 +811,7 @@ class EPOLM(EPO):
 
     Same constructor as :class:`EPO`, but with the pair gate EPO-LM was tuned
     with on by default (``viewgraph_two_way="cross"``,
-    ``viewgraph_scale_tolerant=True``, ``viewgraph_bridge=10``,
+    ``viewgraph_scale_tolerant=True``, ``viewgraph_trees=10``,
     ``viewgraph_cheirality=True``, ``viewgraph_max_magnification=2.0``;
     EPO's defaults keep them off), plus
     ``warm_start_steps``: the first
@@ -850,13 +835,7 @@ class EPOLM(EPO):
     reads absolute poses, so otherwise the result depends on the 3DFM's
     arbitrary world frame at rounding level (ETH3D lounge: 42-84 AUC@1 over
     rigid re-framings of one input). The export re-centres on the same view,
-    so input and output share a frame. ``viewgraph_bridge=10`` (was 5): a
-    join between two groups brings every bridging pair up to 10; lounge's two
-    opposite-facing groups have 7 (median over 6 re-framings 43.5 -> 66.8
-    AUC@1). A join onto a single image keeps 5
-    (:func:`helpers.reprojection.bridge_components`): bridge's lone cameras
-    took 10 mostly spurious pairs otherwise. The other 23 ETH3D scenes have
-    <= 5 candidates (bit-identical).
+    so input and output share a frame.
 
     The intrinsics ``f``, ``cx``, ``cy``, ``k1``, ``k2`` are set one by one,
     each as ``{"value": v, "optim": bool}`` (``None``: both defaults):
@@ -903,12 +882,13 @@ class EPOLM(EPO):
     thresholds, edge-rich ones lose a little; the scene's median count picks
     the thresholds once, for both stages and the fallback's second run.
 
-    ``viewgraph_top_up`` (default :data:`TOP_UP`; ``None`` disables it):
-    images left with fewer than ``min_degree`` pairs by the pair filter take
-    its best rejected pairs from ``min_count`` round-trip inliers on, each
-    weighted by a smoothstep of its count between ``min_count`` and
-    ``min_points`` (:meth:`_top_up_pairs`). They join after the warm start;
-    a scene whose images all have ``min_degree`` pairs runs unchanged.
+    ``viewgraph_trees`` (default 10): the fewer pairs link two images, the
+    fewer inliers their pair needs (:func:`helpers.reprojection.pair_weights`):
+    a pair of the ``m``-th best of this many spanning trees counts fully from
+    ``min_points * m / viewgraph_trees`` round-trip inliers on, a pair that no
+    tree takes from ``min_points`` on. The warm start takes the pairs that
+    count fully, the solver all of them by weight, counted again at the refined
+    cameras (``forward``'s ``top_up_at``).
     """
 
     # The construction's decode also resizes every image to forward()'s
@@ -927,7 +907,6 @@ class EPOLM(EPO):
         k1=None,
         k2=None,
         magnified_attach="rows",
-        viewgraph_top_up=TOP_UP,
         canonical_frame=True,
         edge_boost=BLOCK_BOOST,
         **kwargs,
@@ -941,8 +920,7 @@ class EPOLM(EPO):
         ctor = dict(
             kwargs, warm_start_steps=warm_start_steps, camera_model=camera_model,
             f=f, cx=cx, cy=cy, k1=k1, k2=k2, magnified_attach=magnified_attach,
-            viewgraph_top_up=viewgraph_top_up, canonical_frame=canonical_frame,
-            edge_boost=edge_boost,
+            canonical_frame=canonical_frame, edge_boost=edge_boost,
         )  # fmt: skip
         # Read by EPO._extract_edges / _compute_viewgraph during EPO.__init__
         # (no nn.Module state yet).
@@ -992,12 +970,12 @@ class EPOLM(EPO):
             self._magnified_lenses(magnified_attach) if magnified_attach else None
         )
         self._lvl_dt, self._keep_rows, self._frozen_pp_cams = None, False, ()
-        # Also before anything moves the cameras: the candidates pass the
-        # magnification limit the kept pairs passed.
+        # The construction lists pairs of weight 1 only.
         self._pair_w = None
-        self._top_up = (
-            self._top_up_pairs(viewgraph_top_up) if viewgraph_top_up else None
-        )
+        # Their inliers; the pairs of a ``viewgraph_path`` file count as strong.
+        counts = getattr(self, "valid_points_per_pair", None)
+        counts = counts or dict.fromkeys(self.viewgraph, self.min_points)
+        self._pair_counts = {tuple(sorted(p)): c for p, c in counts.items()}
         self._warm_pending = warm
         self.poses.use_mlp = False  # on only inside _gd_warm_start
         self.poses.update_all_matrices()
@@ -1294,6 +1272,12 @@ class EPOLM(EPO):
         if getattr(self, "bridge_pairs", None):
             self.bridge_pairs = {p for p in self.bridge_pairs if not query_set & set(p)}
         self._set_viewgraph(viewgraph + kept)
+        # The new pairs count fully, whatever a re-test found for the old ones.
+        self._pair_counts = {
+            p: c for p, c in self._pair_counts.items() if not query_set & set(p)
+        } | {tuple(sorted(p)): self.min_points for p in kept}
+        if self._pair_w is not None:
+            self._pair_w[qmask] = self._pair_w[:, qmask] = 1
 
         per_query = {q: sum(1 for _, t in kept if t == q) for q in queries}
         _warn_orphans(per_query, counts, map_names, gates)
@@ -1378,51 +1362,44 @@ class EPOLM(EPO):
 
     def _block_boost(self, boost):
         """``edge_boost={"block": True}`` (the default, ``BLOCK_BOOST``): in a
-        scene whose pair graph joins opposite-facing blocks (at least
-        ``opp_frac`` of the construction pairs have optical axes more than 90
-        degrees apart at the start), the camera with the fewest construction
-        edges among those with such a pair gets its edges again at Canny
-        thresholds x ``factor`` without hysteresis by default
+        scene with groups of images that only pairs of opposite viewing
+        directions link (optical axes more than 90 degrees apart at the
+        start), the camera with the fewest construction edges among those of
+        these pairs gets its edges again at Canny thresholds x ``factor``
+        without hysteresis by default
         (``EPO._boost_edges``, keeping disconnected weak NMS pixels above
         ``low_threshold * factor``, binarised to ``{0, 1}``); every other image
         is re-extracted as it was (``reextract_edges``, so the result is the
         construction's with that one image boosted).
 
-        Why (ETH3D lounge): the weak
-        pairs between opposite-facing groups fit a wrong placement; adding the
-        faint structural edges of the edge-poor cut camera (window frames,
-        benches) gives those pairs the evidence that holds the true one
-        (64.5 -> 89.8 AUC@1). Fires on 3 of the 148 table scenes (lounge, Mip
-        garden and kitchen; the other two move < 0.1), so its threshold is
-        tuned in-sample. The decision is in ``edge_boost_info`` (``opp_frac``
-        always, the pick only when the scene fires; ``None`` without pairs).
+        Why (ETH3D lounge): the few pairs between opposite-facing groups fit a
+        wrong placement; adding the faint structural edges of the edge-poor
+        camera on the cut (window frames, benches) gives those pairs the
+        evidence that holds the true one. The decision is in
+        ``edge_boost_info`` (``None`` without pairs).
         """
-        cfg = {"opp_frac": 0.3, "factor": 2 / 3, **boost}
+        cfg = {"factor": 2 / 3, **boost}
         self.edge_boost_info = None
-        ids = self.image_id_map
-        R = self.poses.get_rotation_matrix(None).detach()  # cam_from_world
-        axes = R[:, 2]
-        pairs = torch.tensor(
-            [(ids[a], ids[b]) for a, b in self.viewgraph], device=axes.device
-        )
-        if pairs.numel() == 0:
+        if not self.viewgraph:
             return
+        ids = self.image_id_map
+        axes = self.poses.get_rotation_matrix(None).detach()[:, 2]  # cam_from_world
+        pairs = torch.tensor([(ids[a], ids[b]) for a, b in self.viewgraph])
+        pairs = pairs.to(axes.device)
         opp = (axes[pairs[:, 0]] * axes[pairs[:, 1]]).sum(1) < 0
-        frac = float(opp.float().mean())
-        self.edge_boost_info = {"opp_frac": frac, "boosted": False}
-        if frac < cfg["opp_frac"]:
+        opp = dict(zip(self.viewgraph, opp.tolist(), strict=True))
+        group = components(p for p, o in opp.items() if not o)
+        cut = [
+            p for p, o in opp.items()
+            if o and group.get(p[0], p[0]) != group.get(p[1], p[1])
+        ]  # fmt: skip
+        self.edge_boost_info = {"cut_pairs": len(cut), "boosted": bool(cut)}
+        if not cut:
             return
         counts = self.pad_masks.params.sum(1)
-        cut = torch.unique(pairs[opp])
-        pick = cut[counts[cut].argmin()]
-        rel = float(counts[pick] / counts.median())
-        name = next(n for n, i in ids.items() if i == int(pick))
-        self.edge_boost_info = {
-            "opp_frac": frac,
-            "pick": name,
-            "rel_edges": rel,
-            "boosted": True,
-        }
+        name = min({n for p in cut for n in p}, key=lambda n: (counts[ids[n]], ids[n]))
+        rel = float(counts[ids[name]] / counts.median())
+        self.edge_boost_info.update(pick=name, rel_edges=rel)
         self._boost_names = [name]
         self.edge_boost["factor"] = cfg["factor"]
         self._reextract_at_construction()
@@ -1536,54 +1513,6 @@ class EPOLM(EPO):
             adj.setdefault(j, []).append(i)
         self.adj_list = adj
         self.images_not_in_viewgraph = set(self.images.keys()) - set(adj.keys())
-
-    def _top_up_pairs(self, cfg):
-        """The degree top-up's ``((name_i, name_j), weight)`` pairs, or ``None``.
-
-        :func:`helpers.reprojection.top_up_low_degree` on the filter's rejected
-        pairs between ``cfg["min_count"]`` and ``min_points`` round-trip
-        inliers that pass the cross-camera magnification limit, as the kept
-        pairs did. GT-free. Why: images with few pairs (the far end of a
-        sequence, a lone viewpoint) are held by a handful of rows while the
-        rest of the scene has tens; their best rejected pairs, down-weighted
-        by how far they fall short of ``min_points``, give them more rows
-        without letting weak pairs pull on the well-covered images.
-        """
-        lo, hi = cfg["min_count"], self.min_points
-        counts = getattr(self, "valid_points_per_pair", None) or {}
-        counts = {p: c for p, c in counts.items() if lo <= c < hi}
-        if counts and self.viewgraph_max_magnification:
-            if getattr(self, "_magnified_attach", None):
-                eligible, mag_info, _ = self._eligible_mag_pairs(list(counts))
-                ok = [p for p in eligible if p not in mag_info]
-            else:
-                ok = limit_cross_camera_magnification(
-                    list(counts), self.images, self.intrinsics, self.poses,
-                    self.viewgraph_max_magnification, device=self.device,
-                )  # fmt: skip
-            counts = {p: counts[p] for p in ok}
-        added = top_up_low_degree(self.viewgraph, counts, cfg["min_degree"], lo, hi)
-        return added or None
-
-    def _apply_top_up(self):
-        """Add the top-up pairs to the viewgraph and their weights to the rows.
-
-        Once per object, after the warm start (Adam keeps the filter's
-        pairs, unweighted). Pairs not added keep their weight (1, or one a
-        re-test set); the cost becomes the weighted mean over pairs.
-        """
-        added, self._top_up = self._top_up, None
-        listed = {tuple(sorted(p)) for p in self.viewgraph}
-        added = [(p, w) for p, w in added if tuple(sorted(p)) not in listed]
-        self._set_viewgraph(self.viewgraph + [p for p, _ in added])
-        N, idx = self.num_images, self.image_id_map
-        W = self._pair_w  # a re-test's weights stay
-        W = torch.ones(N, N, device=self.device, dtype=self.dtype) if W is None else W
-        _set_pair_weights(W, [((idx[i], idx[j]), w) for (i, j), w in added])
-        self._pair_w = W
-        self.top_up_info = {
-            "pairs_added": len(added), "weight_sum": sum(w for _, w in added),
-        }  # fmt: skip
 
     def set_depth_mode(self, depth: str):
         """Select per-image ``(a, b)`` or per-pixel ``a`` depth correction.
@@ -1748,7 +1677,7 @@ class EPOLM(EPO):
         # No free image is the source of a row: nothing depth-related can move.
         self._depth_free = any(d > 0 for d in self._rows["D"])
         self.num_pairs = vg.shape[0]
-        if self._pair_w is not None:  # the top-up's pairs (_apply_top_up)
+        if self._pair_w is not None:  # a re-test's weights (_retest_apply)
             r = self._rows
             w = self._pair_w[r["src"], r["tgt"]]
             if "row_tag" in r:  # level rows weigh 1
@@ -4034,28 +3963,27 @@ class EPOLM(EPO):
         self._edge_w = None
         return {**params, "a": med[:, None].expand_as(params["a"]).contiguous()}
 
-    def retest_pairs(self, params=None, cfg=None, magnification=True):
-        """Test the missing pairs again at the current cameras and update the
-        pair list in place; callable at any moment.
+    def retest_pairs(self, params=None, magnification=True):
+        """Count the pairs again at the current cameras and update the pair
+        list and its weights in place; callable at any moment.
 
         Inside :meth:`forward` it runs at the ``top_up_at`` points; it can
         also be called between calls. ``params`` defaults to the current LM
-        state, ``cfg`` to :data:`RETEST` (keys of :meth:`_regate_add`). The
-        viewgraph, the pair weights, the LM rows (drawn with the current or
-        last ``forward``'s ``max_pairs`` / ``pair_draw``) and the per-row
-        oriented bins are rebuilt, so the next stage or call continues on the
-        new list. With ``magnification=False`` the cross-camera magnification
-        limit is not applied to the new pairs (:meth:`forward`'s ``"last"``
-        point: their rows only meet the fine stage's resolution, where the
-        magnification no longer limits the match). Returns the counts, plus the pairs in the list
-        (``pairs``), those drawn into rows (``drawn``), their weight
-        (``num_pairs``) and the time.
+        state. The viewgraph, the pair weights, the LM rows (drawn with the
+        current or last ``forward``'s ``max_pairs`` / ``pair_draw``) and the
+        per-row oriented bins are rebuilt, so the next stage or call continues
+        on the new list. With ``magnification=False`` the cross-camera
+        magnification limit is not applied to the new pairs (:meth:`forward`'s
+        ``"last"`` point without ``magnified_attach``: their rows only meet the
+        fine stage's resolution, where the magnification no longer limits the
+        match). Returns the counts, plus the pairs in the list (``pairs``),
+        those drawn into rows (``drawn``), their weight (``num_pairs``) and the
+        time.
         """
         params = self.lm_params if params is None else params
         max_pairs, draw = getattr(self, "_pair_args", (4096, "balanced"))
         t0 = time.perf_counter()
-        cfg = RETEST if cfg is None else cfg
-        info = self._regate_add(params, max_pairs, draw, cfg, magnification)
+        info = self._regate_add(params, max_pairs, draw, magnification)
         self._sync()
         info.update(
             pairs=len(self.viewgraph), drawn=self.pairs_drawn,
@@ -4063,44 +3991,43 @@ class EPOLM(EPO):
         )  # fmt: skip
         return info
 
-    def _regate_add(self, params, max_pairs, pair_draw, cfg, magnification=True):
-        """Test the missing pairs of weakly linked images again at the refined
-        cameras and add those that pass.
+    def _regate_add(self, params, max_pairs, pair_draw, magnification=True):
+        """Count the pairs again at the refined cameras and weigh them anew.
 
-        The construction gate tests every pair with the 3DFM's cameras, so an
+        The construction counts every pair with the 3DFM's cameras, so an
         image the 3DFM placed a few degrees off keeps only the pairs that
         survive that error. Once the cameras are refined, the same round-trip
         test (:func:`filter_viewgraph_by_reprojection_batched`, the
         constructor's ``min_points`` / ``reprojection_error`` / grid, with
-        :meth:`_retest_camera`'s distortion and depth scale) runs again on the
-        missing pairs of every image with fewer than ``cfg["min_degree"]``
-        pairs (default 10). Pairs with ``min_points`` inliers join at weight 1;
-        ``cfg`` also takes ``min_count`` (pairs from it on join down-weighted)
-        and ``promote`` (listed down-weighted pairs are tested too).
+        :meth:`_retest_camera`'s distortion and depth scale) runs again on
+        every pair but the listed ones that count fully, and
+        :func:`helpers.reprojection.pair_weights` gives all of them their weight
+        from the latest counts.
         Cross-camera additions pass the magnification limit (at the same
-        cameras, when ``magnification``), additions in a
-        component of fewer than 3 images are dropped, listed pairs never
-        leave, and the rows are redrawn with ``max_pairs`` / ``pair_draw``.
+        cameras, when ``magnification``; with ``magnified_attach`` a pair beyond
+        it that counts fully gets matched-scale rows instead), additions in a
+        component of fewer than 3 images are dropped, listed pairs leave only
+        at weight 0, and the rows are redrawn with ``max_pairs`` /
+        ``pair_draw``.
         Inspired by the two-step reliable-first bundle adjustment of Liu et
-        al., arXiv 2609.04026 (there per line track; here per camera,
+        al., arXiv 2609.04026 (there per line track; here per pair,
         re-verified by EPO's own pair test). Returns the counts.
         """
         before = {tuple(sorted(p)) for p in self.viewgraph}
-        cand, low, info = self._retest_candidates(before, cfg)
-        if not cand and not low:
+        cand = self._retest_candidates(before)
+        info = {"candidates": len(cand)}
+        if not cand:
             return info
         self._write_back(params)
         camera = self._retest_camera(params)
-        new, counts = self._retest_counts(cand + low, camera)
-        # With cfg["min_count"], the degree top-up's rule at the refined
-        # cameras: candidates from min_count up to min_points inliers also
-        # join, down-weighted by top_up_low_degree's smoothstep.
-        lo, hi = cfg.get("min_count"), self.min_points
-        thin = [
-            p for p, c in counts.items() if lo <= c < hi and p not in before
-        ] if lo is not None else []  # fmt: skip
-        up = [p for p in new if p in before]  # promoted low pairs
-        new = [p for p in new if p not in before]
+        _, counts = self._retest_counts(cand, camera)
+        self._pair_counts.update(counts)
+        full = self.min_points
+        weights = pair_weights(self._pair_counts, full, self.viewgraph_trees)
+        before = {p for p in before
+                  if p in weights or self._pair_counts.get(p, full) >= full}  # fmt: skip
+        new = sorted(p for p, w in weights.items() if w == 1 and p not in before)
+        thin = sorted(weights.keys() - before - set(new))
         mag_added = 0
         dropped_mag = []
         mag_info = {}
@@ -4194,8 +4121,7 @@ class EPOLM(EPO):
         info["added"] = len(new)
         if mag_added:
             info["added_magnified"] = mag_added
-        self._retest_apply(before, new, {p: counts[p] for p in thin}, up, lo, info)
-        if new or thin or up or mag_added:
+        if self._retest_apply(before, new, thin, weights, info) or mag_added:
             self.set_pairs(max_pairs, pair_draw)
             # From the fine stage on the oriented fields keep per-row bins:
             # rebuild them for the new rows (stale bins read out of bounds).
@@ -4275,30 +4201,15 @@ class EPOLM(EPO):
             }
         return added
 
-    def _retest_candidates(self, before, cfg):
-        """The re-test's pairs: the missing pairs (not in ``before``) of the
-        images with fewer than ``cfg["min_degree"]`` pairs, and, with
-        ``cfg["promote"]``, the listed down-weighted ones; plus how many.
+    def _retest_candidates(self, before):
+        """The pairs to count again: all but the listed ones (``before``) that
+        count fully.
         """
-        deg = {}
-        for i, j in before:
-            deg[i] = deg.get(i, 0) + 1
-            deg[j] = deg.get(j, 0) + 1
-        min_degree = cfg.get("min_degree", 10)
-        weak = {n for n in self.images if deg.get(n, 0) < min_degree}
-        names = sorted(self.images)
-        cand = [
-            (i, j) for k, i in enumerate(names) for j in names[k + 1 :]
-            if (i in weak or j in weak) and (i, j) not in before
-        ]  # fmt: skip
-        # cfg["promote"]: the down-weighted pairs already in the list (the
-        # degree top-up's) are tested again too; a strong one goes to weight 1.
-        low = []
-        if cfg.get("promote") and self._pair_w is not None:
-            Wc, idx = self._pair_w.cpu(), self.image_id_map
-            low = [p for p in sorted(before) if Wc[idx[p[0]], idx[p[1]]] < 1]
-        info = {"weak_images": len(weak), "candidates": len(cand), "low": len(low)}
-        return cand, low, info
+        full = before
+        if self._pair_w is not None:
+            W, idx = self._pair_w.tolist(), self.image_id_map
+            full = {(i, j) for i, j in before if W[idx[i]][idx[j]] == 1}
+        return [p for p in combinations(sorted(self.images), 2) if p not in full]
 
     def _retest_counts(self, pairs, camera):
         """The round-trip inliers of ``pairs`` with ``camera``
@@ -4327,31 +4238,31 @@ class EPOLM(EPO):
             new = [p for p, c in counts.items() if c >= self.min_points]
         return new, counts
 
-    def _retest_apply(self, before, new, thin, up, lo, info):
-        """Add ``new`` and ``thin`` to the viewgraph and set the weights: ``up``
-        (listed, down-weighted, now strong) to 1, ``thin`` (``pair ->
-        inliers``, from ``lo`` up to ``min_points``) by the degree top-up's
-        smoothstep.
+    def _retest_apply(self, before, new, thin, weights, info):
+        """Make the listed pairs that still count (``before``), ``new`` and
+        ``thin`` the viewgraph and set the ``weights`` of those below
+        ``min_points`` inliers. Returns whether the rows have to be drawn again.
         """
-        idx = self.image_id_map
-        set_w = [((idx[i], idx[j]), 1.0) for i, j in up]
-        if up:
-            info["promoted"] = len(up)
         if thin:
-            if self._pair_w is None:
-                N = self.num_images
-                self._pair_w = torch.ones(N, N, device=self.device, dtype=self.dtype)
-            hi, wsum = self.min_points, 0.0
-            for (i, j), c in thin.items():
-                u = (c - lo) / (hi - lo)
-                w = u * u * (3 - 2 * u)
-                set_w.append(((idx[i], idx[j]), w))
-                wsum += w
-            info.update(added_thin=len(thin), thin_weight_sum=wsum)
-        if set_w:
-            _set_pair_weights(self._pair_w, set_w)
-        if new or thin:
-            self._set_viewgraph(list(before) + list(new) + list(thin))
+            info["added_thin"] = len(thin)
+            info["thin_weight_sum"] = sum(weights[p] for p in thin)
+        full, pairs = self.min_points, {*before, *new, *thin}
+        if not pairs:  # the solve goes on with the pairs it has
+            return False
+        weak = [p for p in pairs if self._pair_counts.get(p, full) < full]
+        links = {p for p in weak if weights[p] == 1}
+        moved = pairs != {tuple(sorted(p)) for p in self.viewgraph}
+        changed = moved or links != self.bridge_pairs
+        self.bridge_pairs = links
+        if weak or self._pair_w is not None:
+            N, idx, old = self.num_images, self.image_id_map, self._pair_w
+            W = torch.ones(N, N, device=self.device, dtype=self.dtype)
+            _set_pair_weights(W, [((idx[i], idx[j]), weights[i, j]) for i, j in weak])
+            changed = changed or old is None or not torch.equal(old, W)
+            self._pair_w = W
+        if moved:
+            self._set_viewgraph(pairs)
+        return changed
 
     def _retest_camera(self, params):
         """The pair test's per-image camera at ``params``
@@ -5284,7 +5195,6 @@ class EPOLM(EPO):
         oriented=ORIENTED,
         tangent=TANGENT,
         feature_stage=None,
-        regate=None,
         top_up_at=TOP_UP_AT,
         intrinsics_from=1,
         split_depth_step=True,
@@ -5579,21 +5489,15 @@ class EPOLM(EPO):
                 corrugated below one pixel; the tangent residual is signed
                 and sub-pixel, which is where the AUC@1 is decided. Triton
                 backend, Canny and per-pixel depth only.
-            regate: None, or a re-test config that replaces :data:`RETEST`
-                and ``top_up_at``: the keys of :meth:`_regate_add` plus
-                ``"at"``, point names as in ``top_up_at`` (default
-                ``("last",)``). E.g. ``{"min_degree": 10}`` re-tests the
-                missing pairs of the images with fewer than 10 pairs before
-                the fine stage and adds the strong ones. Mapping runs only
-                (no ``fixed_images`` / ``dropped_images``). Opt-in.
-            top_up_at: Where the :data:`RETEST` pair re-test runs, when
-                ``regate`` is None: names among ``"warm"`` (at the top of the
-                solve, after any warm start) and ``"last"`` (after the
-                ``clamp_max[-1]`` stage, before the fine stage; without the
-                cross-camera magnification limit, :meth:`retest_pairs`).
+            top_up_at: Where the pairs are counted again and weighed anew
+                (:meth:`retest_pairs`): names among ``"warm"`` (at the top of
+                the solve, after any warm start) and ``"last"`` (after the
+                ``clamp_max[-1]`` stage, before the fine stage; without
+                ``magnified_attach`` the cross-camera magnification limit does
+                not apply there).
                 Default :data:`TOP_UP_AT` (both); ``None`` or ``()`` disables
-                it. An unknown name, here or in ``regate["at"]``, raises
-                ``ValueError``. Mapping runs only.
+                it. An unknown name raises ``ValueError``. Mapping runs only
+                (no ``fixed_images`` / ``dropped_images``).
             intrinsics_from: The first clamp stage whose camera steps move
                 the intrinsics; the coarse stages before it move the poses
                 only (the warm start and the last stages are not affected).
@@ -5668,10 +5572,9 @@ class EPOLM(EPO):
         self._check_last_stage_options(
             depth, fine_edges, mutual_check, release, oriented, lm_backend
         )
-        # The pair re-test: ``regate`` at its "at" points (default "last"), or
-        # RETEST at the top_up_at points; mapping runs only.
+        # The pair re-test: at the top_up_at points of a mapping run.
         mapping = fixed_images is None and dropped_images is None
-        regate, rg_at = _retest_plan(regate, top_up_at, mapping)
+        rg_at = _retest_points(top_up_at, mapping)
         on_disk = (
             getattr(self, "image_path_list", None) is not None
             or getattr(self, "_fine_loader", None) is not None
@@ -5717,16 +5620,11 @@ class EPOLM(EPO):
             # Pose construction can capture the MLP even on a fixed window.
             self._drop_warm_start_graphs()
         self.timings["warm_start"] = t_warm
-        # 1a. The degree top-up's down-weighted pairs join after the warm
-        #     start, in a mapping run only.
-        if self._top_up and fixed_images is None and dropped_images is None:
-            self._apply_top_up()
-            self.set_pairs(max_pairs, pair_draw)
         self.regate_info = {}
         if not hasattr(self, "_regate_base"):  # the construction's size
             self._regate_base = self.images_size
         if "warm" in rg_at:
-            self.regate_info["warm"] = self.retest_pairs(self.lm_params, regate)
+            self.regate_info["warm"] = self.retest_pairs(self.lm_params)
             t_warm += self.regate_info["warm"]["secs"]  # timed as optimisation
             mag = getattr(self, "_mag", None)
         self.timings["fine_edges"] = 0.0
@@ -5844,7 +5742,7 @@ class EPOLM(EPO):
         self._on_cache = None  # free cached fields if _last_stage was skipped
         if "last" in rg_at:
             self.regate_info["last"] = self.retest_pairs(
-                params, regate, bool(getattr(self, "_magnified_attach", None))
+                params, bool(getattr(self, "_magnified_attach", None))
             )
         # 4. The last stage once more on finer edges, with its own budget.
         untimed = 0.0  # its AUC tracking, re-extraction (loading) and warm-up

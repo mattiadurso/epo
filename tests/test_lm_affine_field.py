@@ -308,7 +308,7 @@ def _forward_shell():
     lm.free_mask = torch.ones(2, dtype=torch.bool)
     lm.images_cams_ids = torch.tensor([[0, 0], [1, 0]])
     lm.timings, lm.num_pairs, lm.images_size = {}, 1, 512
-    lm._top_up = lm._mag = lm._geometry_graph = None
+    lm._mag = lm._geometry_graph = None
     lm._rows = {}
     lm.poses = SimpleNamespace(_graphed_mlp=None)
     lm._warm_pending, lm._depth_free, lm.depth_mode = False, True, "pixel"

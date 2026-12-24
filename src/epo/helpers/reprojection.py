@@ -8,6 +8,7 @@ and the tensor-only primitives used in the optimized EPO forward pass.
 import functools
 import logging
 import math
+from collections import Counter
 
 import torch
 import torch.nn.functional as F
@@ -837,140 +838,70 @@ def limit_cross_camera_magnification(
     return [p for p in viewgraph if p not in drop]
 
 
-def bridge_components(viewgraph, counts, names, k=5, min_count=50, k_single=5):
-    """``viewgraph`` plus pairs that join its connected components.
-
-    The filter's rejected pairs that still have ``min_count`` round-trip
-    inliers are grouped by the two components they join. The components are
-    then joined like Kruskal's maximum spanning tree, strongest link first,
-    and every join brings the ``k`` best pairs between its two groups, so a
-    group never hangs on a single pair. Groups with no such pair stay apart.
-
-    A join whose smaller side is a single image takes ``min(k, k_single)``
-    pairs: one camera is fixed by a few links, while two groups need more of
-    them to pin their relative pose and scale. Why: ETH3D lounge's two
-    opposite-facing groups of 5 have 7 candidates and need them all
-    (``k=10``: 43-74 -> 78-87 AUC@1 over 6 re-framings); on bridge the same
-    ``k=10`` added 10 pairs to lone cameras (1215, 1217) already holding 5,
-    8 of them not co-visible at GT, for -4 expected AUC@1 (12 re-framings).
-
-    Args:
-        viewgraph: kept pairs ``(name_i, name_j)``.
-        counts: round-trip inliers of every tested pair (the filter's
-            ``valid_points_per_pair``).
-        names: every image name.
-        k: pairs added per join of two groups.
-        min_count: inliers a bridging pair needs.
-        k_single: cap on the pairs of a join whose smaller side is one image.
-
-    Returns:
-        The kept pairs followed by the bridging pairs.
+def components(pairs):
+    """``name -> representative`` of its connected component in the graph of
+    ``pairs``.
     """
-    parent = {n: n for n in names}
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for i, j in viewgraph:
-        parent[find(i)] = find(j)
-    comp = {n: find(n) for n in names}
-    size = {}
-    for c in comp.values():
-        size[c] = size.get(c, 0) + 1
-    kept = set(viewgraph)
-    links = {}
-    cands = sorted(
-        (p for p, c in counts.items() if p not in kept and c >= min_count),
-        key=lambda p: (-counts[p], p),
-    )
-    for i, j in cands:
-        if comp[i] != comp[j]:
-            links.setdefault(tuple(sorted((comp[i], comp[j]))), []).append((i, j))
-    added = []
-    for a, b in sorted(links, key=lambda ab: (-counts[links[ab][0]], ab)):
-        if find(a) != find(b):
-            parent[find(a)] = find(b)
-            kk = min(k, k_single) if min(size[a], size[b]) == 1 else k
-            added += links[(a, b)][:kk]
-    return list(viewgraph) + added
+    parent = {}
+    for i, j in pairs:
+        parent[_root(parent, i)] = _root(parent, j)
+    return {n: _root(parent, n) for n in list(parent)}
 
 
 def component_sizes(pairs):
     """``name -> size`` of its connected component in the graph of ``pairs``."""
-    parent = {}
-
-    def find(x):
-        parent.setdefault(x, x)
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for i, j in pairs:
-        parent[find(i)] = find(j)
-    size = {}
-    for n in list(parent):
-        size[find(n)] = size.get(find(n), 0) + 1
-    return {n: size[find(n)] for n in parent}
+    group = components(pairs)
+    size = Counter(group.values())
+    return {n: size[g] for n, g in group.items()}
 
 
-def top_up_low_degree(viewgraph, counts, min_degree=10, min_count=300, full_count=750):
-    """Down-weighted pairs for the images with fewer than ``min_degree`` pairs.
+def _root(parent, name):
+    """The representative of ``name`` in the union-find ``parent``."""
+    parent.setdefault(name, name)
+    while parent[name] != name:
+        parent[name] = parent[parent[name]]
+        name = parent[name]
+    return name
 
-    The filter keeps a pair from ``full_count`` round-trip inliers on. Its
-    rejected pairs with at least ``min_count`` are candidates, strongest
-    first: one is added while either of its images has fewer than
-    ``min_degree`` pairs (an added pair counts for both). Images that already
-    have ``min_degree`` pairs get no candidate of their own, so a viewgraph
-    whose images all reach it is returned unchanged. An added pair with ``n``
-    inliers weighs ``smoothstep((n - min_count) / (full_count - min_count))``:
-    1 at ``full_count`` and 0 at ``min_count``, both with zero slope, so a
-    pair's weight changes smoothly as its count crosses either threshold.
-    Pairs that would only form a component of fewer than 3 images are
-    dropped, as EPO drops such components.
+
+def pair_weights(counts, full=750, trees=10, low=8 / 15):
+    """Weight of every image pair: the fewer pairs link its images, the fewer
+    inliers it needs.
+
+    The pairs go into ``trees`` spanning trees, best pair first, each into the
+    first tree that does not link its two images yet. A pair of the ``m``-th
+    tree needs ``full * m / trees`` round-trip inliers to weigh 1, a pair that
+    no tree takes needs ``full``. So the best link between two parts of a scene
+    counts fully from ``full / trees`` inliers on, and one pair more in a dense
+    part has to be strong. Below what it needs, a pair fades out: 0 at ``low``
+    of it.
 
     Args:
-        viewgraph: kept pairs ``(name_i, name_j)``.
-        counts: round-trip inliers of the candidate pairs (the filter's
-            ``valid_points_per_pair``, already screened by any other gate).
-        min_degree: pairs an image should have.
-        min_count: inliers a candidate needs.
-        full_count: the filter's ``min_points``.
+        counts: ``(name_i, name_j) -> round-trip inliers`` of every tested pair.
+        full: inliers for weight 1 between firmly linked images.
+        trees: spanning trees, the links that hold an image firmly; 0: every
+            pair needs ``full``.
+        low: share of the inliers a pair needs at which it weighs 0.
 
     Returns:
-        A list of ``((name_i, name_j), weight)``.
+        ``(name_i, name_j) -> weight``, without the pairs that weigh 0.
     """
-    kept = {tuple(sorted(p)) for p in viewgraph}
-    deg = {}
-    for i, j in kept:
-        deg[i], deg[j] = deg.get(i, 0) + 1, deg.get(j, 0) + 1
-    cands = sorted(
-        (
-            (tuple(sorted(p)), c) for p, c in counts.items()
-            if min_count <= c < full_count and tuple(sorted(p)) not in kept
-        ),
-        key=lambda pc: (-pc[1], pc[0]),
-    )  # fmt: skip
-    added = []
-    for (i, j), c in cands:
-        if deg.get(i, 0) < min_degree or deg.get(j, 0) < min_degree:
-            added.append(((i, j), c))
-            deg[i], deg[j] = deg.get(i, 0) + 1, deg.get(j, 0) + 1
-    if not added:
-        return []
-    # Components of the kept + added pairs; keep the added pairs of those
-    # with at least 3 images.
-    size = component_sizes(list(kept) + [p for p, _ in added])
-    out = []
-    for (i, j), c in added:
-        if size[i] >= 3:
-            # smoothstep, the cubic Hermite step of GLSL's smoothstep()
-            s = (c - min_count) / (full_count - min_count)
-            out.append(((i, j), s * s * (3 - 2 * s)))
-    return out
+    parents, weights = [{} for _ in range(trees)], {}
+    floor = low * full / max(trees, 1)  # weighs 0 even in the first tree
+    pairs = [p for p, c in counts.items() if c > floor]
+    for pair in sorted(pairs, key=lambda p: (-counts[p], p)):
+        need = full
+        for m, parent in enumerate(parents, 1):
+            i, j = (_root(parent, name) for name in pair)
+            if i != j:
+                parent[i] = j
+                need = full * m / trees
+                break
+        n = counts[pair]
+        u = 1.0 if n >= need else (n / need - low) / (1 - low)
+        if u > 0:
+            weights[pair] = u * u * (3 - 2 * u)
+    return weights
 
 
 def _batch_pair_counts(

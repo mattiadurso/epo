@@ -67,9 +67,14 @@ distance-field residual in the anneal stages.
 
 The pairs: up to 4096, drawn `"balanced"` (the best-connected images give up
 pairs first), from a viewgraph gated both ways across cameras with a per-pair
-depth scale, components bridged and points behind a camera not counted (the
-`viewgraph_*` defaults of `EPOLM`). With several lenses, one depth scale per
-lens moves in the frozen-depth phases (`camera_depth_scale`).
+depth scale and points behind a camera not counted (the `viewgraph_*` defaults
+of `EPOLM`). The fewer pairs link two images, the fewer inliers their pair
+needs (`helpers/reprojection.py: pair_weights`): the pairs go into ten spanning
+trees, best pair first, and one of the `m`-th tree counts fully from `75 m`
+round-trip inliers on, one that no tree takes from 750 on; below that it fades
+out. The warm start takes the pairs that count fully, the solver all of them by
+weight. With several lenses, one depth scale per lens moves in the frozen-depth
+phases (`camera_depth_scale`).
 
 Caps: 45 LM iterations per coarse start, 150 in total (the fine-edge and
 annealing stages have their own 100 each on top). Localisation (`polish_map` /

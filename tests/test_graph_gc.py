@@ -184,7 +184,7 @@ def test_skipped_warm_start_releases_constructor_graph(options):
     lm.intrinsics = SimpleNamespace(k_params=torch.ones(1, 3))
     lm.intr_optim = dict.fromkeys(("f", "k1", "k2", "cx", "cy"), False)
     lm.depth_mode, lm.lm_params = "pixel", {"a": torch.zeros(2, 1)}
-    lm._warm_pending, lm._geometry_graph, lm._top_up = True, None, None
+    lm._warm_pending, lm._geometry_graph = True, None
     lm.timings = {}
     lm.set_pairs = lambda *_: None
     lm.num_pairs = 0  # stop at the guard after warm-start selection

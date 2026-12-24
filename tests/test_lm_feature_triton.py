@@ -46,14 +46,14 @@ def _smooth_maps(g, n_img, H, W, channels):
     return maps - maps.mean(dim=(1, 2), keepdim=True) + 0.3
 
 
-def _feature_problem(seed=5, channels=8, half=True, cutoff=1.0, **kw):
+def _feature_problem(seed=5, channels=8, half=True, cutoff=1.0, n_img=4, **kw):
     """``_cuda_problem`` (per-pixel depth) with feature maps of ``1.5 x
     1.25`` the canvas measuring the pad's edges (the pad is emptied, as in
     the stage). ``half``: the maps in float16, as the stage stores them.
     """
     canvas = 64
     base, geo, rows, num_pairs = _cuda_problem(
-        seed=seed, n_img=4, n_pts=1024, canvas=canvas, **kw
+        seed=seed, n_img=n_img, n_pts=1024, canvas=canvas, **kw
     )
     g = torch.Generator().manual_seed(seed + 100)
     n_img = base["q"].shape[0]
@@ -2856,3 +2856,36 @@ def test_triton_feature_jacobian_masks_nonfinite_maps_and_gradients(all_nan):
         assert torch.allclose(c_tri, c_ref, rtol=1e-4, atol=1e-5)
         assert torch.allclose(H_tri, H_ref, rtol=1e-3, atol=1e-4)
         assert torch.allclose(g_tri, g_ref, rtol=1e-3, atol=1e-4)
+
+
+def test_compact_list_fallback_repeats(monkeypatch):
+    """The per-source direct fallback adds several rows into the same ``V``
+    entries; a compact list hands one edge to a different thread in each row.
+    Without a barrier between rows, updates are lost at random."""
+    from epo.lm_helpers.system import edge_lists, lm_feat_norms
+    from epo.triton_dev.lm_helpers.system import blocks
+
+    base, geo, rows, num_pairs = _feature_problem(seed=21, n_img=16)
+    monkeypatch.setattr(
+        blocks,
+        "_adjoint_bad_rows",
+        lambda H_tt, H_ss, t_ts, tol=5e-6: torch.ones(
+            H_tt.shape[0], device=H_tt.device, dtype=torch.uint8
+        ),
+    )
+    _, full = lm_feat_norms(base, geo, rows, min_depth=MIN_DEPTH, return_full=True)
+    valid = torch.cat([v for _, v in full])
+    g = torch.Generator().manual_seed(3)
+    listed = valid & (torch.rand(valid.shape, generator=g).cuda() < 0.3)
+    geo["feat"]["list"] = edge_lists(listed, valid, rows, csr_only=True)
+    geo["feat"]["list_generation"] = 1
+    n_c = 6 * base["q"].shape[0] + 5 * base["alpha"].shape[0]
+    kw = {"clamp_max": CLAMP, "huber_delta": DELTA, "min_depth": MIN_DEPTH}
+    runs = [
+        lm_system(
+            base, geo, rows, n_c, num_pairs, backend="triton", pose_only=True, **kw
+        )[3]["V"].clone()
+        for _ in range(8)
+    ]
+    assert runs[0].abs().max() > 0
+    assert all(torch.equal(runs[0], v) for v in runs[1:])

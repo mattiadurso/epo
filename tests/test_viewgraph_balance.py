@@ -1,15 +1,16 @@
-"""Pair-set helpers: the balanced pair draw, component bridging, lens grouping."""
+"""Pair-set helpers: the balanced pair draw, the pair weights, lens grouping."""
 
 import itertools
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from epo import epo as epo_mod
 from epo import epolm as epo_lm_mod
 from epo.epo import EPO
 from epo.epolm import EPOLM, _balanced_draw
-from epo.helpers.reprojection import bridge_components, component_sizes
+from epo.helpers.reprojection import component_sizes, pair_weights
 
 
 def test_balanced_draw_evens_out_degrees():
@@ -74,26 +75,105 @@ def test_balanced_draw_is_seeded():
     assert torch.equal(a, b)
 
 
-def test_bridge_components_joins_strongest_links_only():
-    """Joins by the best rejected pairs, k per join, and ignores pairs under min_count."""
-    names = list("abcdefghij")
-    vg = [("a", "b"), ("b", "c"), ("c", "d"), ("e", "f"), ("f", "g"), ("h", "i")]
-    counts = {p: 1000 for p in vg}
-    counts.update(
-        {("a", "e"): 300, ("b", "e"): 200, ("c", "f"): 120, ("d", "g"): 60,
-         ("a", "h"): 40, ("g", "h"): 80, ("i", "j"): 10}
-    )  # fmt: skip
-    out = bridge_components(vg, counts, names, k=2, min_count=50)
-    assert out[: len(vg)] == vg
-    assert out[len(vg) :] == [("a", "e"), ("b", "e"), ("g", "h")]
+def _fade(share, low=8 / 15):
+    """Weight of a pair with this share of the inliers it needs."""
+    u = min(1.0, max(0.0, (share - low) / (1 - low)))
+    return u * u * (3 - 2 * u)
 
 
-def test_bridge_components_leaves_connected_graph_alone():
-    """A connected viewgraph gets no pair."""
-    names = list("abc")
-    vg = [("a", "b"), ("b", "c")]
-    counts = {("a", "b"): 900, ("b", "c"): 900, ("a", "c"): 500}
-    assert bridge_components(vg, counts, names) == vg
+def _groups(*groups, inliers=2000):
+    """Every pair within each group of images, all strong."""
+    return {p: inliers for g in groups for p in itertools.combinations(g, 2)}
+
+
+def test_pair_weights_in_a_dense_scene_depend_on_the_inliers_alone():
+    """No tree needs a weak pair there: 750 inliers for weight 1, 400 for 0."""
+    names = [f"{k:02d}" for k in range(60)]
+    g = torch.Generator().manual_seed(0)
+    counts = {p: 750 + int(torch.randint(5000, (1,), generator=g))
+              for p in _groups(names)}  # fmt: skip
+    weak = dict(zip(itertools.combinations(names[:4], 2), (749, 700, 575, 450, 400, 90),
+                    strict=True))  # fmt: skip
+    got = pair_weights({**counts, **weak})
+    for p, n in weak.items():
+        assert got.get(p, 0) == pytest.approx(_fade(n / 750))
+    assert weak.keys() - got.keys() == {p for p, n in weak.items() if n <= 400}
+    assert all(got[p] == 1 for p in counts.keys() - weak.keys())
+
+
+def test_pair_weights_ask_for_more_with_every_link_between_two_groups():
+    """The m-th link between two groups needs m tenths of 750."""
+    a, b = [f"a{k}" for k in range(12)], [f"b{k}" for k in range(12)]
+    links = [(a[k], b[k]) for k in range(6)]
+    inliers = (300, 290, 280, 270, 260, 250)
+    got = pair_weights({**_groups(a, b), **dict(zip(links, inliers, strict=True))})
+    for m, (p, n) in enumerate(zip(links, inliers, strict=True), 1):
+        assert got.get(p, 0) == pytest.approx(_fade(n / (75 * m)))
+    assert got[links[0]] == got[links[2]] == 1 and 0 < got[links[4]] < 1
+
+
+def test_pair_weights_hold_every_image_by_its_best_pair():
+    """A lone image keeps its best link at weight 1, down to a tenth of 750."""
+    counts = {**_groups("abcdefgh"), ("a", "z"): 80, ("b", "z"): 79, ("a", "y"): 40}
+    got = pair_weights(counts)
+    assert got[("a", "z")] == 1
+    assert ("b", "z") not in got and ("a", "y") not in got
+
+
+def test_pair_weights_ignore_the_order_of_the_pairs():
+    """The same weights whatever order the pairs were tested in."""
+    g = torch.Generator().manual_seed(0)
+    pairs = list(itertools.combinations(range(12), 2))
+    counts = dict(zip(pairs, torch.randint(0, 9, (66,), generator=g).tolist(),
+                      strict=True))  # fmt: skip
+    counts = {p: 100 * n for p, n in counts.items()}  # many ties
+    shuffled = [pairs[k] for k in torch.randperm(66, generator=g).tolist()]
+    assert pair_weights(counts) == pair_weights({p: counts[p] for p in shuffled})
+
+
+@pytest.mark.parametrize("tied_by", ["opposite", "both"])
+def test_edge_boost_fires_when_only_opposite_pairs_tie_two_groups(tied_by):
+    """Two rows of cameras face each other: the boost fires if nothing but
+    pairs across the two directions ties them, whatever the share of those."""
+    names = [f"{k}.jpg" for k in range(8)]
+    vg = [*itertools.combinations(names[:4], 2), *itertools.combinations(names[4:], 2)]
+    vg.append((names[0], names[4]))  # they face each other
+    R = torch.eye(3).repeat(8, 1, 1)
+    R[4:, 0, 0] = R[4:, 2, 2] = -1
+    if tied_by == "both":  # an image between the groups looks sideways
+        R = torch.cat([R, torch.tensor([[[0.0, 0, -1], [0, 1, 0], [1, 0, 0]]])])
+        names.append("8.jpg")
+        vg += [(names[1], names[8]), (names[5], names[8])]
+    lm = object.__new__(EPOLM)
+    lm.viewgraph, lm.image_id_map = vg, {n: i for i, n in enumerate(names)}
+    lm.poses = SimpleNamespace(get_rotation_matrix=lambda _: R)
+    edges = torch.arange(len(names), 0, -1)[:, None] > torch.arange(len(names))
+    lm.pad_masks, lm.edge_boost = SimpleNamespace(params=edges), {"block": True}
+    built = []
+    lm._reextract_at_construction = lambda: built.append(lm._boost_names)
+    lm._block_boost({"block": True})
+    info = lm.edge_boost_info
+    if tied_by == "both":
+        assert info == {"cut_pairs": 0, "boosted": False} and not built
+    else:
+        assert info["boosted"] and built == [[names[4]]]  # the fewest edges
+
+
+def test_edge_boost_takes_a_camera_of_a_pair_that_ties_two_groups():
+    """An opposite pair within a group (a and c, linked through b as well) does
+    not count, however few edges its cameras have."""
+    names, yaw = ["a", "b", "c", "d"], torch.tensor([0.0, 60, 120, 300]).deg2rad()
+    s, c, o = yaw.sin(), yaw.cos(), torch.zeros(4)
+    R = torch.stack([c, o, -s, o, o + 1, o, s, o, c], 1).reshape(4, 3, 3)
+    lm = object.__new__(EPOLM)
+    lm.viewgraph = [("a", "b"), ("a", "c"), ("b", "c"), ("c", "d")]
+    lm.image_id_map = {n: i for i, n in enumerate(names)}
+    lm.poses = SimpleNamespace(get_rotation_matrix=lambda _: R)
+    edges = torch.tensor([1, 4, 3, 2])[:, None] > torch.arange(4)  # a has fewest
+    lm.pad_masks, lm.edge_boost = SimpleNamespace(params=edges), {"block": True}
+    lm._reextract_at_construction = lambda: None
+    lm._block_boost({"block": True})
+    assert (lm.edge_boost_info["cut_pairs"], lm._boost_names) == (1, ["d"])
 
 
 def test_lens_groups_split_by_focal_only():
@@ -223,7 +303,7 @@ def _lm_shell_with_bridges(names, id_map, pairs_names, bridges):
     lm.intrinsics = SimpleNamespace(image_to_tensor_idx={0: 0})
     lm._n_cam = 1
     lm._lm_ext = False
-    lm._pair_w = None
+    lm._pair_w, lm._pair_counts = None, {}
     lm.bridge_pairs = set(bridges)
     lm.set_fixed_images(None)
     lm._set_viewgraph(pairs_names)
@@ -296,8 +376,9 @@ def test_compute_viewgraph_records_and_prunes_bridge_pairs(monkeypatch):
     counts = {p: 1000 for p in kept}
     counts.update(
         {
-            ("a0", "b0"): 200,  # survives bridging and pruning
-            ("a1", "b1"): 150,  # dropped by magnification limit
+            ("a0", "b0"): 200,  # the best link of the two groups
+            ("a1", "b1"): 160,  # the second, beyond the magnification limit
+            ("a2", "b2"): 100,  # less than a second or third needs
             ("c0", "c1"): 300,  # forms a 2-image component -> dropped
         }
     )
@@ -320,7 +401,7 @@ def test_compute_viewgraph_records_and_prunes_bridge_pairs(monkeypatch):
     epo.viewgraph_two_way = "symmetric"
     epo.viewgraph_scale_tolerant = True
     epo.viewgraph_cheirality = True
-    epo.viewgraph_bridge = 2
+    epo.viewgraph_trees = 10
     epo.viewgraph_max_magnification = 2.0
     epo.device = "cpu"
     epo.verbose = False
@@ -329,6 +410,8 @@ def test_compute_viewgraph_records_and_prunes_bridge_pairs(monkeypatch):
     assert epo.bridge_pairs == {("a0", "b0")}
     assert ("a0", "b0") in epo.viewgraph
     assert ("a1", "b1") not in epo.viewgraph
+    assert ("a1", "b1") in epo.viewgraph_pre_limit  # attached at matched scale
+    assert ("a2", "b2") not in epo.viewgraph
     assert ("c0", "c1") not in epo.viewgraph
 
 
@@ -341,6 +424,8 @@ def test_add_queries_strips_query_bridges_even_if_readded(monkeypatch):
         names, id_map, [("m0", "m1"), ("m1", "m2"), ("m0", "q0")], bridges
     )
     lm.min_points = 100
+    lm._pair_counts = {("m0", "q0"): 0, ("m0", "m1"): 60}
+    lm._pair_w = torch.full((4, 4), 0.5, dtype=torch.float64)
     lm.poses = None
     lm.verbose = False
     lm.edges_padded = SimpleNamespace(params=None)
@@ -354,3 +439,7 @@ def test_add_queries_strips_query_bridges_even_if_readded(monkeypatch):
     lm.add_queries(["q0"])
     assert ("m0", "q0") in lm.viewgraph
     assert lm.bridge_pairs == {("m0", "m1")}
+    # The query's pairs are new: nothing a re-test found for them holds on.
+    assert lm._pair_w[0].tolist() == [0.5, 0.5, 0.5, 1] == lm._pair_w[:, 0].tolist()
+    assert lm._pair_counts[("m0", "m1")] == 60  # the map's pairs keep theirs
+    assert lm._pair_counts[("m0", "q0")] == lm.min_points

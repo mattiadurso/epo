@@ -1,11 +1,10 @@
 """The pair re-test of ``epo.epolm`` (``retest_pairs`` / ``top_up_at``).
 
-What it must do: test the missing pairs again at the current cameras; strong
-pairs (``min_points`` round-trip inliers) join at weight 1, pairs from
-``min_count`` on join down-weighted (the degree top-up's smoothstep), listed
-down-weighted pairs go to weight 1 once they test strong, no listed pair
-leaves, and the LM rows, their weights and the cost normaliser follow. The
-round-trip test itself is replaced by a table of inlier counts, so these run
+What it must do: count the pairs again at the current cameras and give each
+its weight by :func:`epo.helpers.reprojection.pair_weights` from the latest
+counts; every pair with a weight joins, listed pairs that count fully are not
+counted again, a listed pair leaves only at weight 0, and the LM rows, their
+weights and the cost normaliser follow. The round-trip test itself is replaced by a table of inlier counts, so these run
 on a bare ``EPOLM`` shell: no scene, no GPU. The camera-aware round trip is
 tested on its own, on a synthetic plane.
 """
@@ -22,7 +21,7 @@ import pytest
 import torch
 
 from epo import epolm as epo_lm
-from epo.epolm import EPOLM, RETEST
+from epo.epolm import EPOLM
 
 N_IMG = 6
 NAMES = [f"img{i}.jpg" for i in range(N_IMG)]
@@ -60,8 +59,12 @@ def _shell(pairs, pair_w=None):
     lm.images_size = lm._regate_base = 512
     lm._write_back = lambda params: None
     lm._pair_w = pair_w
+    # No trees: the weights depend on the inliers alone, a smoothstep from 400
+    # to 750.
+    lm.viewgraph_trees, lm.bridge_pairs = 0, set()
     lm.set_fixed_images(None)
     lm._set_viewgraph([(NAMES[i], NAMES[j]) for i, j in pairs])
+    lm._pair_counts = dict.fromkeys(lm.viewgraph, 2000)
     lm._pair_args = (None, "balanced")
     # The 3DFM's camera (k1 = 0, a = 0): the re-test is the construction's.
     lm.lm_params = {"a": torch.zeros(N_IMG, 4, dtype=torch.float64),
@@ -118,30 +121,92 @@ def test_strong_join_at_one_thin_down_weighted_weak_left_out(counts):
     assert _w(lm, 0, 1) == 1.0  # untouched
 
 
-def test_only_missing_pairs_are_tested_and_listed_ones_never_leave(counts):
-    """The listed pairs are not re-tested (no promote) and stay even at 0."""
+def test_listed_pairs_that_count_fully_are_not_counted_again(counts):
+    """They stay, whatever their count would be now."""
     lm = _shell([(0, 1), (1, 2)])
     lm.set_pairs(None)
-    lm.retest_pairs(cfg={**RETEST, "promote": False})
+    lm.retest_pairs()
     tested = {tuple(sorted(p)) for p in counts.calls[0]["pairs"]}
     assert (NAMES[0], NAMES[1]) not in tested
     assert len(tested) == N_IMG * (N_IMG - 1) // 2 - 2
     assert {(NAMES[0], NAMES[1]), (NAMES[1], NAMES[2])} <= set(lm.viewgraph)
 
 
-def test_promotion_sets_strong_low_pairs_to_one_and_keeps_the_rest(counts):
-    """A listed down-weighted pair that now tests strong goes to 1; one that
-    stays below 750 keeps its weight."""
+def _weak(lm, i, j, inliers, weight):
+    """Make the listed pair a weak one."""
+    lm._pair_counts[NAMES[i], NAMES[j]] = inliers
+    lm._pair_w[i, j] = lm._pair_w[j, i] = weight
+
+
+def test_listed_weak_pairs_get_the_weight_of_their_new_count(counts):
+    """Counted again: strong now -> 1, still weak -> its smoothstep, none
+    left -> out of the list, so that the pair draw cannot take it."""
     W = torch.ones(N_IMG, N_IMG, dtype=torch.float64)
-    W[0, 1] = W[1, 0] = 0.2
-    W[1, 2] = W[2, 1] = 0.3
-    lm = _shell([(0, 1), (1, 2), (2, 3)], pair_w=W)
+    lm = _shell([(0, 1), (1, 2), (2, 3), (3, 4)], pair_w=W)
+    for (i, j), w in {(0, 1): 0.2, (1, 2): 0.3, (3, 4): 0.4}.items():
+        _weak(lm, i, j, 500, w)
     lm.set_pairs(None)
-    counts.table.update({(0, 1): 800, (1, 2): 600})
-    info = lm.retest_pairs()
-    assert info["promoted"] == 1
+    counts.table.update({(0, 1): 800, (1, 2): 600, (3, 4): 0})
+    lm.retest_pairs()
     assert _w(lm, 0, 1) == _w(lm, 1, 0) == 1.0
-    assert _w(lm, 1, 2) == pytest.approx(0.3)
+    assert _w(lm, 1, 2) == pytest.approx(_smooth(600))
+    assert (NAMES[3], NAMES[4]) not in lm.viewgraph
+    assert _row_pairs(lm) == {(0, 1), (1, 2), (2, 3)}
+
+
+def test_a_pair_that_leaves_ties_no_new_pair_to_the_scene(counts):
+    """(2, 3) weighs nothing any more, so (3, 4) would link two images alone."""
+    W = torch.ones(N_IMG, N_IMG, dtype=torch.float64)
+    lm = _shell([(0, 1), (1, 2), (0, 2), (2, 3)], pair_w=W)
+    _weak(lm, 2, 3, 500, 0.2)
+    lm.set_pairs(None)
+    counts.table.update({(3, 4): 900})
+    lm.retest_pairs()
+    assert _row_pairs(lm) == {(0, 1), (1, 2), (0, 2)}
+
+
+def test_a_re_test_that_leaves_no_pair_changes_nothing(counts):
+    W = torch.ones(N_IMG, N_IMG, dtype=torch.float64)
+    lm = _shell([(0, 1), (1, 2), (0, 2)], pair_w=W)
+    for i, j in ((0, 1), (1, 2), (0, 2)):
+        _weak(lm, i, j, 500, 0.2)
+    lm.set_pairs(None)
+    listed = list(lm.viewgraph)
+    # Every listed pair counts 0 and (3, 4) would link two images alone.
+    counts.table.update({(3, 4): 900})
+    lm.retest_pairs()
+    assert lm.viewgraph == listed and _w(lm, 0, 1) == 0.2
+
+
+def test_a_re_test_asks_less_of_a_pair_that_few_others_support(counts):
+    """Ten trees: the second link between two triangles counts fully from 150
+    inliers on."""
+    lm = _shell([(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5), (0, 3)])
+    lm.viewgraph_trees = 10
+    lm.set_pairs(None)
+    counts.table.update({(1, 4): 160, (2, 5): 100})
+    info = lm.retest_pairs()
+    assert info["added"] == 1 and "added_thin" not in info
+    assert _w(lm, 1, 4) == 1.0 and (NAMES[1], NAMES[4]) in lm.viewgraph
+    assert lm.bridge_pairs == {(NAMES[1], NAMES[4])}  # kept by the pair draw
+    assert (NAMES[2], NAMES[5]) not in lm.viewgraph
+
+
+def test_a_link_that_turns_strong_is_drawn_like_any_other_pair(counts):
+    """The draw keeps the weak links that count fully; one that has
+    ``min_points`` inliers now loses that protection, so it draws again."""
+    lm = _shell([(0, 1), (1, 2), (0, 2)], torch.ones(6, 6, dtype=torch.float64))
+    lm._pair_args = (1, "balanced")
+    lm._pair_counts[NAMES[0], NAMES[1]] = 500
+    lm.bridge_pairs = {(NAMES[0], NAMES[1])}
+    lm.set_pairs(1, "balanced")
+    assert _row_pairs(lm) == {(0, 1)}
+    lm._pair_w[0, 1] = lm._pair_w[1, 0] = 0.9  # so that it is counted again
+    counts.table.update({(0, 1): 800})
+    lm.retest_pairs()
+    want = _row_pairs(lm)
+    lm.set_pairs(1, "balanced")
+    assert not lm.bridge_pairs and _row_pairs(lm) == want
 
 
 def test_rows_weights_and_normaliser_follow_the_re_test(counts):
@@ -184,26 +249,23 @@ def test_the_pair_test_keeps_its_geometry_after_the_fine_reload(counts):
 
 
 def test_the_re_test_points_are_warm_and_last_and_others_raise():
-    """By default RETEST runs at both points; regate runs at its "at" (default
-    "last"); nothing outside a mapping run; an unknown name raises."""
-    plan = epo_lm._retest_plan
+    """Both points by default, nothing outside a mapping run; an unknown name
+    raises."""
+    points = epo_lm._retest_points
     assert epo_lm.TOP_UP_AT == ("warm", "last")
-    cfg, at = plan(None, epo_lm.TOP_UP_AT, True)
-    assert at == {"warm", "last"} and {**cfg, "at": None} == {**RETEST, "at": None}
-    assert plan({"min_degree": 10}, epo_lm.TOP_UP_AT, True)[1] == {"last"}
-    assert plan(None, epo_lm.TOP_UP_AT, False)[1] == set()
-    assert plan(None, (), True) == (None, set())
-    for regate, top_up_at in ((None, ("lats",)), ({"at": ("coarse",)}, None),
-                              (None, (4,))):  # fmt: skip
+    assert points(epo_lm.TOP_UP_AT, True) == {"warm", "last"}
+    assert points(epo_lm.TOP_UP_AT, False) == points((), True) == points(None, True)
+    assert points((), True) == set()
+    for bad in (("lats",), (4,)):
         with pytest.raises(ValueError):
-            plan(regate, top_up_at, True)
+            points(bad, True)
 
 
 def test_a_promotion_alone_rebuilds_the_rows(counts):
     """No new pair, one promotion: the rows' weights must still change."""
     W = torch.ones(N_IMG, N_IMG, dtype=torch.float64)
-    W[0, 1] = W[1, 0] = 0.2
     lm = _shell([(0, 1), (1, 2)], pair_w=W)
+    _weak(lm, 0, 1, 500, 0.2)
     lm.set_pairs(None)
     before = lm.num_pairs
     counts.table.update({(0, 1): 800})
@@ -281,19 +343,6 @@ def test_pairs_that_would_form_a_two_image_component_are_not_added(counts):
     info = lm.retest_pairs()
     assert info["added"] == 2
     assert {(NAMES[2], NAMES[3]), (NAMES[3], NAMES[4])} <= set(lm.viewgraph)
-
-
-def test_the_degree_top_up_keeps_the_weights_already_set():
-    """A re-test before the top-up: its weights stay, a listed pair is not
-    re-weighted by the top-up."""
-    W = torch.ones(N_IMG, N_IMG, dtype=torch.float64)
-    W[0, 1] = W[1, 0] = 0.3
-    lm = _shell([(0, 1), (1, 2)], pair_w=W)
-    lm._top_up = [((NAMES[2], NAMES[3]), 0.5), ((NAMES[1], NAMES[0]), 0.7)]
-    lm._apply_top_up()
-    assert _w(lm, 0, 1) == pytest.approx(0.3)
-    assert _w(lm, 2, 3) == pytest.approx(0.5)
-    assert lm.top_up_info["pairs_added"] == 1
 
 
 def test_a_non_integer_grid_scale_counts_per_base_grid(counts):

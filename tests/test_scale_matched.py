@@ -457,7 +457,6 @@ def test_attached_rows_respect_max_pairs_dropped_images_and_repeated_forward():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     opts = dict(
@@ -546,7 +545,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_all_mag.len_viewgraph == 0
@@ -577,7 +575,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_two.len_viewgraph == 0
@@ -592,7 +589,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
         magnified_attach=None,
     )
@@ -622,7 +618,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     lm_mix(
@@ -655,7 +650,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_gt32.len_viewgraph == 0
@@ -681,7 +675,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     lm_mix32(
@@ -726,7 +719,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_nomag._mag is None
@@ -771,7 +763,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     # Remove the second component from init so retesting must rediscover the
@@ -798,15 +789,12 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
 
     def _fake_chain_counts(pairs, camera):
         found = [("3/im.png", "4/im.png"), ("4/im.png", "5/im.png")]
-        return found, {p: lm_chain.min_points + 10 for p in found}
+        n = lm_chain.min_points + 10
+        return found, {p: n * (p in found) for p in pairs}
 
     lm_chain._retest_counts = _fake_chain_counts
     try:
-        info_c = lm_chain.retest_pairs(
-            lm_chain.lm_params,
-            {"min_degree": 10, "promote": False},
-            magnification=True,
-        )
+        info_c = lm_chain.retest_pairs(lm_chain.lm_params, magnification=True)
     finally:
         lm_chain._retest_counts = orig_counts
     assert info_c["added"] == 1
@@ -839,7 +827,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_rev._mag is None
@@ -885,7 +872,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=64.0,
     )
     assert all("3/im.png" not in p for p in lm_hi.viewgraph)
@@ -905,9 +891,9 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     )
     assert all("3/im.png" not in p for p in lm_hi.viewgraph)
 
-    # 10. Default viewgraph_top_up must also enforce bidirectional + <= 32x
+    # 10. Pairs below min_points must also pass the bidirectional + <= 32x
     #     magnification filtering (140x140 images, (100,100,100,4000) with
-    #     min_points=750 so default top-up interval [400, 750) actually runs).
+    #     min_points=750 so that some have 400 to 750 inliers).
     n140 = 140
     img140 = torch.rand(3, n140, n140)
     dep140 = torch.full((n140, n140), 3.0)
@@ -937,9 +923,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         assert any(
             400 <= c < 750 and "3/im.png" in p
             for p, c in (lm_top.valid_points_per_pair or {}).items()
-        )
-        assert lm_top._top_up is None or all(
-            "3/im.png" not in p for p, _ in lm_top._top_up
         )
         lm_top(
             clamp_max=(10.0, 3.0),
@@ -980,7 +963,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_first._mag is None
@@ -1030,7 +1012,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     assert lm_warm._mag is not None
@@ -1083,7 +1064,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     orig_meta = {
@@ -1133,7 +1113,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     lm_three(
@@ -1161,7 +1140,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     lm_wconn.viewgraph = [("0/im.png", "1/im.png")]
@@ -1172,7 +1150,8 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
 
     def _fake_ord_counts(pairs, camera):
         found = [("2/im.png", "3/im.png")]
-        return found, {p: lm_wconn.min_points + 10 for p in found}
+        n = lm_wconn.min_points + 10
+        return found, {p: n * (p in found) for p in pairs}
 
     lm_wconn._retest_counts = _fake_ord_counts
     try:
@@ -1217,7 +1196,6 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
         viewgraph_max_magnification=2.0,
     )
     rep_meta = {

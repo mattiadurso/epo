@@ -2958,6 +2958,7 @@ def _feat_direct_fallback_v_kernel(  # noqa: PLR0913
                         mask=mask,
                     )
                     b += BLOCK_P
+                tl.debug_barrier()  # the next row may reach an edge from another warp
 
 
 def lm_rows_dt_tgt_triton(  # noqa: PLR0913

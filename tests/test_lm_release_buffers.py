@@ -33,7 +33,6 @@ def _scene():
         warm_start_steps=0,
         edge_gate=None,
         edge_boost=None,
-        viewgraph_top_up=None,
     )
 
 
