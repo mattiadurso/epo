@@ -2,8 +2,8 @@
 
 LoopMap loops VGGT-Omega's aggregator at test time with the same weights,
 re-injecting the image tokens each pass, and stops when the latent tokens
-settle (adaptive stopping, ``K=AUTO``, at most 32 passes by default). Drop-in
-replacement for the other wrappers, backed by the pristine clone at
+settle (adaptive stopping) or after ``K`` passes (``max_steps``, 4 by default).
+Drop-in replacement for the other wrappers, backed by the pristine clone at
 ``third_party/loopmap``:
 
     from epo.wrapper.loopmap_wrapper import LoopMapWrapper
@@ -18,14 +18,14 @@ The images enter the network through the shared loader
   ``SQUARE_SIDE = 512`` (matching ``loopmap.inference.inference_size_hw`` on
   uniform scenes and falling back to 512x512 black pad on mixed-aspect
   scenes);
-- adaptive stopping with the upstream config (``max_steps=None``, i.e.
-  ``K=AUTO``); pass an int to cap the passes, and ``adaptive=False`` to run
-  exactly that many;
+- adaptive stopping with the upstream rule, but at most 4 passes instead of 32
+  (more take longer and hardly change the poses); ``max_steps`` sets another
+  cap, ``None`` the upstream one, and ``adaptive=False`` runs exactly that many;
 - poses camera-to-world in OpenCV axes, inverted here to world-to-camera;
   pinhole intrinsics with the principal point at the frame centre
   (``CENTRED_PRINCIPAL_POINT = True``);
-- runs LoopMap's own native inference unmodified (pure input feeding and
-  output conversion/saving).
+- runs LoopMap's own fast inference with full-precision weights (the 8-bit
+  weights cost accuracy on some scenes).
 
 LoopMap has no confidence head: ``depth_conf`` is ``None`` (omitted from
 ``depths.pth`` and ``ff_data`` so downstream dense refitting and confidence
@@ -70,7 +70,7 @@ class LoopMapWrapper(BaseWrapper):
         cuda_id: int = 0,
         seed: int = 42,
         oom_safe: bool = False,
-        max_steps: int | None = None,
+        max_steps: int | None = 4,
         long_side: int = 512,
         adaptive: bool = True,
         framing: str = "auto",
@@ -83,8 +83,8 @@ class LoopMapWrapper(BaseWrapper):
             cuda_id: CUDA device index (CPU fallback if unavailable).
             seed: Random seed for reproducibility.
             oom_safe: Unused (no BA path); kept for interface parity.
-            max_steps: Cap on refinement passes; ``None`` keeps the upstream
-                adaptive-stopping config (``K=AUTO``).
+            max_steps: Cap on refinement passes (LoopMap's ``K``); ``None``
+                keeps the upstream cap (32).
             long_side: Inference long side (upstream default 512).
             adaptive: Upstream adaptive stopping; ``False`` runs exactly
                 ``max_steps`` passes.
@@ -112,9 +112,10 @@ class LoopMapWrapper(BaseWrapper):
     def _load_model(self, model_path: str) -> LoopMapper:
         """Load LoopMap from a checkpoint file, a local directory or a repo id."""
         self._announce_weights(model_path)
+        kw = {"device": self.device, "memory_efficient": {"quantize_weights": False}}
         if os.path.isfile(model_path):
-            return LoopMapper.from_checkpoint(model_path, device=self.device)
-        return LoopMapper.from_pretrained(model_path, device=self.device)
+            return LoopMapper.from_checkpoint(model_path, **kw)
+        return LoopMapper.from_pretrained(model_path, **kw)
 
     def _run_model(self, images: torch.Tensor) -> dict:
         """Run LoopMap on a ``(N, 3, H, W)`` tensor; numpy outputs on the canvas."""

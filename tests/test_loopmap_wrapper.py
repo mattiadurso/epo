@@ -21,6 +21,7 @@ class _FakeMapper:
 
     def loop(self, images, max_steps=None, adaptive_stopping=None):
         """One ``primary`` reconstruction, as ``LoopMapper.loop`` returns."""
+        self.max_steps = max_steps
         n, _, h, w = images.shape
         c2w = torch.eye(4).repeat(n, 1, 1)
         c2w[:, 0, 3] = torch.arange(n, dtype=torch.float32)
@@ -97,8 +98,31 @@ def test_loopmap_depths_survive_dense_refit_export(wrapper, scene, tmp_path):
     assert int(out.count_nonzero()) == h * w
 
 
-def test_load_model_keeps_native_loopmap_unmodified(monkeypatch):
-    """LoopMapWrapper must not patch LoopMapper with VGGT-Omega attention/blocks."""
+def test_loopmap_defaults_enable_fast_mode():
+    """The imported LoopMapper enables fast inference by default."""
+    import inspect
+
+    import epo.wrapper.loopmap_wrapper as lw
+
+    for fn in (lw.LoopMapper.from_pretrained, lw.LoopMapper.from_checkpoint):
+        params = inspect.signature(fn).parameters
+        assert getattr(params.get("accelerate"), "default", None) == "auto"
+
+
+@pytest.mark.parametrize("kwargs, passes", [({}, 4), ({"max_steps": 7}, 7)])
+def test_passes_are_capped_at_four_unless_given(monkeypatch, kwargs, passes):
+    """``max_steps`` (LoopMap's K) is 4 by default and reaches the model."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(LoopMapWrapper, "_load_model", lambda *_: _FakeMapper())
+    w = LoopMapWrapper(**kwargs)
+    w._run_model(torch.zeros(2, 3, 32, 32))
+    assert w.model.max_steps == passes
+
+
+def test_load_model_keeps_native_loopmap_unmodified(monkeypatch, tmp_path):
+    """LoopMapWrapper keeps fast LoopMap inference with full-precision weights."""
+    from loopmap.models.memory_efficient_inference import resolve_memory_efficient
+
     import epo.wrapper.loopmap_wrapper as lw
 
     sentinel = object()
@@ -106,13 +130,30 @@ def test_load_model_keeps_native_loopmap_unmodified(monkeypatch):
 
     class _FakeLoopMapper:
         @staticmethod
-        def from_pretrained(model_path, device=None):
-            calls.append((model_path, device))
+        def from_pretrained(model_path, *, device=None, memory_efficient=None):
+            calls.append(("pretrained", model_path, device, memory_efficient))
+            return sentinel
+
+        @staticmethod
+        def from_checkpoint(model_path, *, device=None, memory_efficient=None):
+            calls.append(("checkpoint", model_path, device, memory_efficient))
             return sentinel
 
     monkeypatch.setattr(lw, "LoopMapper", _FakeLoopMapper)
     w = object.__new__(LoopMapWrapper)
     w.device = torch.device("cpu")
-    loaded = w._load_model("facebook/loopmap")
-    assert loaded is sentinel
-    assert calls == [("facebook/loopmap", torch.device("cpu"))]
+    ckpt = tmp_path / "model.safetensors"
+    ckpt.write_bytes(b"")
+    opt = {"quantize_weights": False}
+    assert w._load_model("facebook/loopmap") is sentinel
+    assert w._load_model(str(ckpt)) is sentinel
+    assert calls == [
+        ("pretrained", "facebook/loopmap", torch.device("cpu"), opt),
+        ("checkpoint", str(ckpt), torch.device("cpu"), opt),
+    ]
+    cuda = torch.device("cuda", 0)
+    auto = resolve_memory_efficient("auto", device=cuda)
+    resolved = resolve_memory_efficient(calls[0][3], device=cuda)
+    assert resolved.quantize_weights is False
+    assert resolved.host_offload_above_patches == auto.host_offload_above_patches
+    assert resolved.host_offload_above_patches is not None
