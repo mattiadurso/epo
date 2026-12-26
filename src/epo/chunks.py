@@ -1082,8 +1082,12 @@ class ChunkedSfM:
         )
         solved = (chunk_poses, chunk_groups, chunk_edges, chunk_entries, cameras)
         self.spent = dict(model=0.0, epo=0.0)
+        home = plan["home"]
         for c, idx in enumerate(plan["chunks"]):
-            groups = self.solve([keys[i] for i in idx], f"chunk_{c:03d}", solved)
+            keep = {keys[i] for i in idx if home[i] == c}
+            groups = self.solve(
+                [keys[i] for i in idx], f"chunk_{c:03d}", solved, keep=keep
+            )
             self.log(
                 f"chunk {c + 1}/{len(plan['chunks'])}: {len(idx)} images, groups of {[len(g) for g in groups][:6]}"
             )
@@ -1099,12 +1103,12 @@ class ChunkedSfM:
         times["merge"] = round(time.time() - t, 1)
         self.camera = np.median(np.stack(cameras), axis=0) if cameras else None
         # every image: its home chunk's entry, in the map's units and at its merged pose
-        home = plan["home"]
         for i, k in enumerate(keys):
-            e = dict(chunk_entries[home[i]][k])
-            e["depth"] = e["depth"] / scales[home[i]].get(k, scales[home[i]][None])
+            e = chunk_entries[home[i]].pop(k)
+            e["depth"].div_(scales[home[i]].get(k, scales[home[i]][None]))
             e["pose"] = torch.from_numpy(merged[k][:3, :4]).float()
             self.entries[k] = e
+        chunk_entries.clear()
         self.poses, self._graph = merged, None
         self.info = dict(images=len(keys), chunks=len(plan["chunks"]), capacity=self.capacity, shared=[round(s, 3) for s in plan["shared"]],
                          merge=log, times=times)  # fmt: skip
@@ -1183,11 +1187,15 @@ class ChunkedSfM:
         self.log(msg)
         return None
 
-    def solve(self, ck: list, name: str, solved: tuple) -> list:
+    def solve(
+        self, ck: list, name: str, solved: tuple, keep: set | None = None
+    ) -> list:
         """One pass of the model on ``ck`` and EPO-LM on it, appended to ``solved``.
 
         If EPO-LM fails, the chunk keeps the model's start poses as one group,
         emits a warning, saves the chunks solved so far, and continues.
+        ``keep`` restricts which entries are retained in ``chunk_entries``
+        (``None`` keeps all, ``set()`` keeps none, e.g. for bridge chunks).
         """
         chunk_poses, chunk_groups, chunk_edges, chunk_entries, cameras = solved
         t = time.time()
@@ -1196,15 +1204,23 @@ class ChunkedSfM:
         refined = self._refine_chunk(ff, ck, name) if self.epo_chunks else None
         if refined is None:
             poses, groups, edges = {k: to4(ff[k]["pose"]) for k in ck}, [list(ck)], []
+            kept = {
+                k: dict(ff[k], depth=ff[k]["depth"].clone())
+                for k in ck
+                if keep is None or k in keep
+            }
         else:
             poses, cam, factor, groups, edges = refined
-            for k in ck:  # the depth in the units of the refined poses
-                ff[k] = dict(ff[k], depth=ff[k]["depth"] * factor[k])
+            kept = {
+                k: dict(ff[k], depth=ff[k]["depth"] * factor[k])
+                for k in ck
+                if keep is None or k in keep
+            }
             cameras.append(cam)
         chunk_poses.append(poses)
         chunk_groups.append(groups)
         chunk_edges.append(edges)
-        chunk_entries.append(ff)
+        chunk_entries.append(kept)
         if (
             self.epo_chunks
             and refined is None
@@ -1274,7 +1290,7 @@ class ChunkedSfM:
             ck = [self.keys[theirs[j]] for j in near] + [
                 self.keys[main[j]] for j in ours
             ]
-            groups = self.solve(ck, f"bridge_{n:03d}", solved)
+            groups = self.solve(ck, f"bridge_{n:03d}", solved, keep=set())
             tried.update(ck[: len(near)])
             n += 1
             self.log(

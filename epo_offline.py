@@ -106,7 +106,7 @@ def find_images(root):
     """The images under ``root``, as names relative to it, sorted."""
     return sorted(
         os.path.relpath(os.path.join(d, f), root)
-        for d, _, files in os.walk(root)
+        for d, _, files in os.walk(root, followlinks=True)
         for f in files
         if f.lower().endswith(IMAGE_TYPES)
     )
