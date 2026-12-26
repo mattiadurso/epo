@@ -46,7 +46,7 @@
 
 ## Results
 
-Mean pose AUC on scenes of up to 150 images and end-to-end runtime in seconds (one RTX 4090), per dataset group. *+feat* adds the optional featuremetric stage.
+Mean pose AUC on scenes of up to 150 images and end-to-end runtime in seconds (one RTX 4090), per dataset group. *+feat* adds the featuremetric stage (on by default in `epo_offline.py`; pass `--skip-feature-stage` for edge-only).
 
 <table>
   <thead>
