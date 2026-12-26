@@ -10,6 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import pytest
 import torch
 
 from epo.lm_helpers.solve import _cholesky_solve
@@ -52,6 +53,115 @@ def test_active_indices_give_the_mask_step():
     active = torch.rand(60, generator=torch.Generator().manual_seed(1)) > 0.3
     a = solve_damped(A, b, 1e-3, active)
     assert torch.equal(a, solve_damped(A, b, 1e-3, active.nonzero().squeeze(1)))
+
+
+def _principal_point_problem(f, n_img=6, n_pts=60):
+    """Known points seen by cameras whose shared principal point is off.
+
+    Returns ``(residuals, offset)``: the reprojection error in px as a function
+    of ``(rotations, translations, cx, cy)``, the start at zero, and the
+    ``(cx, cy)`` that solves it (all poses staying at zero).
+    """
+    from test_lm_jacobian import _skew
+
+    g = torch.Generator().manual_seed(0)
+
+    def rnd(*shape):
+        return 2 * torch.rand(*shape, generator=g, dtype=torch.float64) - 1
+
+    points = torch.cat([rnd(n_pts, 2), 4 + 0.5 * rnd(n_pts, 1)], 1)
+    t0 = 0.2 * rnd(n_img, 3)
+
+    def project(p):
+        w, t = p[: 3 * n_img].view(n_img, 3), p[3 * n_img : -2].view(n_img, 3)
+        x = points @ torch.linalg.matrix_exp(_skew(w)).mT + (t0 + t)[:, None]
+        return f * x[..., :2] / x[..., 2:] + p[-2:]
+
+    offset = torch.tensor([8.0, -5.0], dtype=torch.float64)
+    seen = project(torch.cat([offset.new_zeros(6 * n_img), offset]))
+    return (lambda p: (project(p) - seen).reshape(-1)), offset
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+def test_floor_scale_frees_the_principal_point(scaled):
+    """The damping floor has the unit of the rotations (rad): ``cx`` / ``cy`` (px)
+    lie under it and stay near their start. ``1 / f^2`` gives them the floor of
+    the angle they amount to, and they reach the solution."""
+    from epo.lm_helpers.solve import solve_damped
+
+    f = 500.0
+    residuals, offset = _principal_point_problem(f)
+    p = torch.zeros(6 * 6 + 2, dtype=torch.float64)
+    active, scale = torch.ones_like(p, dtype=torch.bool), torch.ones_like(p)
+    scale[-2:] = 1 / f**2
+    for _ in range(12):
+        J, r = torch.func.jacfwd(residuals)(p), residuals(p)
+        p = p + solve_damped(
+            J.T @ J, J.T @ r, 1e-7, active, floor_scale=scale if scaled else None
+        )
+    left = float((p[-2:] - offset).norm() / offset.norm())
+    assert left < 1e-9 if scaled else left > 0.9
+
+
+def test_schur_solves_scale_the_floor_of_the_dense_system():
+    """``solve_schur`` with a ``floor_scale`` takes the step of the full system
+    damped with the scaled floor, ``solve_schur_try`` the same one bit for bit,
+    and a factor of 1 changes nothing."""
+    from test_lm_jacobian import CLAMP, DELTA, MIN_DEPTH, _dense_system, _extended
+
+    from epo.lm_helpers.solve import check_ok, solve_schur, solve_schur_try
+    from epo.lm_helpers.system import lm_system
+
+    base, geo, rows, num_pairs = _extended(True, seed=11)
+    n_c, lam, rel = 6 * base["q"].shape[0] + 5 * base["alpha"].shape[0], 1e-9, 1e-3
+    _, H, g, land = lm_system(
+        base, geo, rows, n_c, num_pairs, need_jac=True,
+        clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
+    )  # fmt: skip
+    idx, scale = torch.arange(6, n_c), torch.ones_like(g)
+    scale[-4:] = torch.tensor([1e-2, 2e-2, 3e-2, 4e-2], dtype=g.dtype)
+    dc, dl = solve_schur(H, g, land, lam, idx, rel, floor_scale=scale)
+
+    Hf, gf = _dense_system(base, geo, rows, num_pairs, n_c)
+    damp = lam * Hf.diagonal() + rel * land["h"].max()
+    damp[:n_c] = (lam * H.diagonal()).clamp(min=rel * H.diagonal()[6:].max() * scale)
+    ref = torch.linalg.solve((Hf + torch.diag(damp))[6:, 6:], -gf[6:])
+    assert torch.allclose(dc[6:], ref[: n_c - 6], rtol=1e-7, atol=1e-12)
+    assert torch.allclose(dl.reshape(-1), ref[n_c - 6 :], rtol=1e-7, atol=1e-12)
+
+    *step, check = solve_schur_try(H, g, land, lam, idx, rel, floor_scale=scale)
+    assert check_ok(check) and torch.equal(step[0], dc) and torch.equal(step[1], dl)
+    plain = solve_schur(H, g, land, lam, idx, rel)[0]
+    ones = solve_schur(H, g, land, lam, idx, rel, floor_scale=torch.ones_like(g))[0]
+    assert torch.equal(ones, plain) and not torch.allclose(dc, plain, rtol=1e-3)
+
+
+def test_floor_scale_is_set_for_a_free_principal_point_only():
+    """``EPOLM._set_floor_scale``: ``1 / f^2`` on ``cx`` / ``cy`` when the option
+    is on and they move, else ``None``: the solves then run as without it."""
+    from types import SimpleNamespace
+
+    from epo.epolm import EPOLM
+
+    lm = object.__new__(EPOLM)
+    lm._n_pose, lm._n_cam, lm.n_params = 6 * 3, 2, 6 * 3 + 5 * 2
+    k_params = torch.tensor([[400.0, 256.0, 256.0], [1000.0, 256.0, 256.0]])
+    lm.intrinsics = SimpleNamespace(k_params=k_params)
+    params = {"alpha": torch.tensor([0.25, 0.0])}
+    for scaled, free in ((False, True), (True, False)):
+        lm._scaled_floor, lm._intr_act = scaled, {"cx": free, "cy": free}
+        lm._set_floor_scale(params)
+        assert lm._floor_scale is None
+
+    lm._scaled_floor, lm._intr_act = True, {"cx": True, "cy": True}
+    lm._set_floor_scale(params)
+    scale = lm._floor_scale
+    f = torch.tensor([500.0, 1000.0, 500.0, 1000.0], dtype=torch.float64)
+    assert torch.equal(scale[:-4], torch.ones(24, dtype=torch.float64))
+    assert torch.allclose(scale[-4:], 1 / f**2)
+    # A later stage updates the same tensor: captured solves read it.
+    lm._set_floor_scale({"alpha": torch.zeros(2)})
+    assert lm._floor_scale is scale and float(scale[-4]) == 1 / 400**2
 
 
 def _schur_problem(dtype=torch.float64):

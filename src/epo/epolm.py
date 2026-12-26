@@ -1009,6 +1009,7 @@ class EPOLM(EPO):
         self._intr_act = dict.fromkeys(_INTRINSICS, False)
         self._intr_from = 0  # forward's intrinsics_from
         self._hold_intr = False  # the intrinsics are held (_coarse_start)
+        self._scaled_floor, self._floor_scale = False, None  # _set_floor_scale
         self._fixed_poses = False  # forward's fixed_poses
         self._lm_ext = False  # extended row layout (k2 / principal point move)
         self._smooth_Q = None  # basis of the smooth pose step, when one is on
@@ -1917,6 +1918,28 @@ class EPOLM(EPO):
             self._live = (pad, pad._version, live)
         return self._live[2]
 
+    def _set_floor_scale(self, params):
+        """Factor of the damping floor per camera parameter, for this stage.
+
+        The floor (:func:`solve_damped`) is relative to the largest diagonal
+        entry, a rotation's or a focal's, about ``f^2`` times that of ``cx`` /
+        ``cy``: in px these sit under it and never move. ``1 / f^2`` gives them
+        the floor of the angle they amount to.
+        """
+        if not getattr(self, "_scaled_floor", False) or not (
+            self._intr_act["cx"] or self._intr_act["cy"]
+        ):
+            self._floor_scale = None
+            return
+        f = self.intrinsics.k_params[:, 0].double() * (1 + params["alpha"].double())
+        scale = torch.ones(self.n_params, dtype=torch.float64, device=f.device)
+        o = self._n_pose + 3 * self._n_cam  # cx block, cy after it
+        scale[o : o + 2 * self._n_cam] = (1 / f**2).repeat(2)
+        if getattr(self, "_floor_scale", None) is None:
+            self._floor_scale = scale
+        else:  # in place: the solve graphs read this tensor
+            self._floor_scale.copy_(scale)
+
     def _principal_point_prior(self, sigma):
         """``(ref, weight, axes)`` of the principal-point prior, or ``None``."""
         axes = [a for a, n in enumerate(("cx", "cy")) if self._intr_act[n]]
@@ -2376,7 +2399,10 @@ class EPOLM(EPO):
         s_act = torch.ones(C, dtype=torch.bool, device=H.device)
         s_act[self._scale_gauge_cam] = False
         act = torch.cat([active, s_act])
-        delta = solve_damped(Ha, ga, state["lam"], act)
+        fsc = getattr(self, "_floor_scale", None)
+        if fsc is not None:
+            fsc = torch.cat([fsc, fsc.new_ones(C)])
+        delta = solve_damped(Ha, ga, state["lam"], act, floor_scale=fsc)
         da = delta[n_c:][cams][:, None] * self.pad_masks.params
         return delta[:n_c], da.to(state["params"]["a"].dtype)
 
@@ -3081,11 +3107,12 @@ class EPOLM(EPO):
         H, g, land, lam = state["H"], state["g"], state["land"], state["lam"]
         split = getattr(self, "_split_depth_step", True) and schur and idx.numel() > 0
         key = (schur, split)
+        fsc = getattr(self, "_floor_scale", None)
 
         def eager():
             if schur:
-                return solve_schur(H, g, land, lam, idx, split=split)
-            return solve_damped(H, g, lam, idx)
+                return solve_schur(H, g, land, lam, idx, split=split, floor_scale=fsc)
+            return solve_damped(H, g, lam, idx, floor_scale=fsc)
 
         if state.pop("eager", False) or idx.numel() == 0:
             return eager()
@@ -3109,8 +3136,10 @@ class EPOLM(EPO):
 
             def fn(lam_t):
                 if schur:
-                    return solve_schur_try(H, g, land, lam_t, idx, split=split)
-                return solve_damped_try(H, g, lam_t, idx)
+                    return solve_schur_try(
+                        H, g, land, lam_t, idx, split=split, floor_scale=fsc
+                    )
+                return solve_damped_try(H, g, lam_t, idx, floor_scale=fsc)
 
             ent[3] = ReplayGraph(fn, [lam_t], warmup=0)
         *step, check = ent[3](lam_t)
@@ -3210,6 +3239,7 @@ class EPOLM(EPO):
         ``auc`` is ``(gt_path, opt, auc_every)``.
         """
         self._last_h = None
+        self._set_floor_scale(params)
         keep_h = o.pop("keep_h", False)
         cost_kw = {
             "clamp_max": clamp_max,
@@ -5178,6 +5208,7 @@ class EPOLM(EPO):
         principal_point=True,
         prior_sigma_px=None,
         principal_point_sigma=30.0,
+        scaled_floor=False,
         multi_start=True,
         camera_depth_scale=True,
         fine_edges=FINE_EDGES,
@@ -5301,6 +5332,9 @@ class EPOLM(EPO):
                 ``cy`` learned, 30 keeps mip at its fixed-centre AUC and
                 ETH3D at +8.3 / +2.7 AUC@1 / @5 (no prior: mip -2.6 / -0.5;
                 50 ties 30; 10 pins the point, 100 lets it drift).
+            scaled_floor: Damping floor of ``cx`` / ``cy`` in the unit of an
+                angle (:meth:`_set_floor_scale`). ``False``: the common floor,
+                which all but freezes them whatever ``principal_point_sigma``.
             multi_start: Run the coarse stages (all clamp stages but the last,
                 ``schedule="depth_last"`` only) from two starts -- per-camera,
                 and with the first stage's pose step restricted to smooth
@@ -5671,6 +5705,7 @@ class EPOLM(EPO):
         scalar = isinstance(clamp_max, int | float)
         clamps = (clamp_max,) if scalar else tuple(clamp_max)
         self._pp_prior = self._principal_point_prior(principal_point_sigma)
+        self._scaled_floor = bool(scaled_floor)
         self._split_depth_step = bool(split_depth_step)
         self._on_cfg, self._on, self._on_cache, self._on_untimed = (
             oriented, None, None, 0.0,

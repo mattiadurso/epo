@@ -20,7 +20,7 @@ schur_back_triton = kernel("epo.triton_dev.lm_helpers.solve", "schur_back_triton
 logger = logging.getLogger(__name__)
 
 
-def solve_damped(H, g, lam, active, floor_rel=1e-5, damp_diag=None):
+def solve_damped(H, g, lam, active, floor_rel=1e-5, damp_diag=None, floor_scale=None):
     """Damped normal-equation step ``-(H + lam D)^-1 g`` on ``active``.
 
     ``active`` is a bool mask, or the indices of its ``True`` entries (which
@@ -33,7 +33,9 @@ def solve_damped(H, g, lam, active, floor_rel=1e-5, damp_diag=None):
     directions (global scale, an image whose edges share one depth) need an
     absolute floor to be factorisable when ``lam`` is tiny. If Cholesky still
     fails the floor is raised tenfold, twice, before falling back to
-    ``lstsq``.
+    ``lstsq``. ``floor_scale``, one factor per parameter, multiplies the floor:
+    it has the unit of the largest entry (rotations, in rad), so a parameter in
+    px sits under it whatever ``lam`` is.
     """
     # Solve on the active parameters only; frozen ones get an exact zero.
     idx = active if active.dtype == torch.long else active.nonzero().squeeze(1)
@@ -42,6 +44,8 @@ def solve_damped(H, g, lam, active, floor_rel=1e-5, damp_diag=None):
     Ha, ga, diag, dmax = _active_system(H, g, idx, damp_diag)
     for attempt in range(3):
         floor = floor_rel * 10**attempt * dmax
+        if floor_scale is not None:
+            floor = floor * floor_scale[idx]
         Hd = Ha + torch.diag((lam * diag).clamp(min=floor))
         da = _cholesky_solve(Hd, -ga)
         if da is not None:
@@ -64,7 +68,7 @@ def _active_system(H, g, idx, damp_diag):
     return Ha, ga, diag, diag.max().clamp(min=1e-30)
 
 
-def solve_damped_try(H, g, lam, idx, floor_rel=1e-5, damp_diag=None):
+def solve_damped_try(H, g, lam, idx, floor_rel=1e-5, damp_diag=None, floor_scale=None):
     """:func:`solve_damped`'s first attempt without its host check.
 
     Returns ``(delta, check)``: ``delta`` is :func:`solve_damped`'s result
@@ -75,6 +79,8 @@ def solve_damped_try(H, g, lam, idx, floor_rel=1e-5, damp_diag=None):
     """
     Ha, ga, diag, dmax = _active_system(H, g, idx, damp_diag)
     floor = floor_rel * 10**0 * dmax
+    if floor_scale is not None:
+        floor = floor * floor_scale[idx]
     Hd = Ha + torch.diag((lam * diag).clamp(min=floor))
     x, check = _cholesky_try(Hd, -ga)
     delta = torch.zeros_like(g)
@@ -123,7 +129,7 @@ def _cholesky_solve(A, b, rtol=1e-6):
     return torch.cholesky_solve(b[:, None], L)[:, 0]
 
 
-def solve_schur(H, g, land, lam, active, floor_rel=1e-5, split=False):
+def solve_schur(H, g, land, lam, active, floor_rel=1e-5, split=False, floor_scale=None):
     """LM step with the per-pixel depths eliminated by Schur complement.
 
     Why: with per-pixel depth the system has one unknown per edge (~1-2M)
@@ -155,6 +161,7 @@ def solve_schur(H, g, land, lam, active, floor_rel=1e-5, split=False):
         active: ``(n_c,)`` bool, the camera parameters being optimised (or
             their indices, see :func:`solve_damped`).
         floor_rel: relative damping floor (see :func:`solve_damped`).
+        floor_scale: per-camera-parameter factor of that floor, or None.
         split: if True, also return ``dl_own = -H_ll^-1 g_l`` (each edge's own
             damped Newton step, without the camera-coupling term), so the line
             search can scale the camera step and coupling by ``s > 1`` without
@@ -165,19 +172,23 @@ def solve_schur(H, g, land, lam, active, floor_rel=1e-5, split=False):
         ``(delta_c, delta_l, dl_own)`` when ``split`` is True.
     """
     S, g_red, back = _schur_reduce(H, g, land, lam, floor_rel, split=split)
-    delta_c = solve_damped(S, g_red, lam, active, floor_rel, H.diagonal())
+    delta_c = solve_damped(S, g_red, lam, active, floor_rel, H.diagonal(), floor_scale)
     dl = _schur_back(delta_c, *back)
     return (delta_c, *dl) if split else (delta_c, dl)
 
 
-def solve_schur_try(H, g, land, lam, idx, floor_rel=1e-5, split=False):
+def solve_schur_try(
+    H, g, land, lam, idx, floor_rel=1e-5, split=False, floor_scale=None
+):
     """:func:`solve_schur` with :func:`solve_damped_try`'s camera solve:
     ``(delta_c, delta_l, check)`` (or ``(delta_c, delta_l, dl_own, check)``
     with ``split=True``), valid whenever :func:`check_ok` accepts ``check``
     (no device sync, so it can be captured in a CUDA graph).
     """
     S, g_red, back = _schur_reduce(H, g, land, lam, floor_rel, split=split)
-    delta_c, check = solve_damped_try(S, g_red, lam, idx, floor_rel, H.diagonal())
+    delta_c, check = solve_damped_try(
+        S, g_red, lam, idx, floor_rel, H.diagonal(), floor_scale
+    )
     dl = _schur_back(delta_c, *back)
     return (delta_c, *dl, check) if split else (delta_c, dl, check)
 
