@@ -7,7 +7,7 @@ short warm start of that loop followed by a full-batch Levenberg-Marquardt
 (no MLP); per camera the focal scale ``alpha``, two radial distortion terms
 ``k1``, ``k2`` and the principal point ``(cx, cy)``, each given or not and
 optimised or not (:class:`EPOLM`); and one depth scale per edge pixel
-(``z' = z(1+a_k)``, default) or one ``(a, b)`` per image (``z' = z(1+a)+b``).
+(``z' = z(1+a_k)``).
 The camera is EPO's: ``f_x = f (1 + alpha)``, ``f_y = f_x aspect``, with
 ``aspect`` the fixed anisotropy of the image resize (``CameraModule.aspect``).
 
@@ -15,11 +15,11 @@ How :meth:`EPOLM.forward` runs:
 
 1. Warm start (first call only): EPO's own Adam + MLP loop for
    ``warm_start_steps``; its poses and focal scales become LM's start.
-2. Coarse stages (clamp 25 px, then 10 px), cameras only, from two starts:
-   per-camera steps, and steps restricted to a smooth field over the
-   trajectory in the first stage. The 25 px stage moves the poses alone, the
-   intrinsics join from the 10 px stage on (``intrinsics_from``). The start
-   with the lower cost at the last clamp continues.
+2. Coarse stages (clamp 25 px, then 10 px), cameras only, with the first
+   stage's pose steps automatically restricted to a smooth field over the
+   trajectory (``lm_helpers/smooth.py``) when ``schedule == "depth_last"``
+   and more than 4 cameras are free. The 25 px stage moves the poses alone,
+   the intrinsics join from the 10 px stage on.
 3. Last stage (clamp 3 px), on oriented distance fields from here on (one
    per edge-orientation bin, ``oriented``): drop the edges failing the mutual
    nearest-edge check (``mutual_check``), then cameras only until the cost
@@ -29,9 +29,7 @@ How :meth:`EPOLM.forward` runs:
 4. The last stage once more on finer edges (``fine_edges``) at a higher
    working resolution (``fine_size``).
 5. Two more stages with the clamp and the Huber threshold halved each time
-   (``anneal``); with ``release`` (off by default), the last check's drops
-   are undone and the per-edge depth reset to its per-image median before
-   them.
+   (``anneal``).
 
 One LM iteration (:meth:`EPOLM._lm_step`):
 
@@ -59,29 +57,31 @@ Where the math lives:
   :meth:`EPOLM._retract`;
 * damping, line search and clamp stages: :meth:`EPOLM._lm_step`,
   :meth:`EPOLM._line_search`, :meth:`EPOLM._run_stage`;
-* the two coarse starts (per-camera, smooth subspace) and the choice between
-  them: :meth:`EPOLM._run_coarse`, ``lm_helpers/smooth.py``;
+* the coarse stages and the smooth subspace of the first stage:
+  :meth:`EPOLM._run_coarse`, ``lm_helpers/smooth.py``;
 * the warm start, a short run of EPO's Adam + MLP loop before LM:
   :meth:`EPOLM._gd_warm_start`;
 * the mutual nearest-edge check and the fine-edge re-extraction of the
   last stage: ``lm_helpers/mutual.py``, ``lm_helpers/edges.py``.
 """
 
-import gc
 import logging
 import math
 import os
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from functools import wraps
 from itertools import combinations
 from types import MappingProxyType
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 
 from epo.epo import EPO
 from epo.extractors.canny import CannyEdgeDetector
+from epo.helpers.cuda_graph_ops import release_captured_graph
 from epo.helpers.load import load_and_preprocess_images
 from epo.helpers.reprojection import (
     component_sizes,
@@ -92,7 +92,23 @@ from epo.helpers.reprojection import (
     pair_magnification,
     pair_weights,
 )
+from epo.lm_helpers.config import (
+    FINE_EDGES as FINE_EDGES,
+)
+from epo.lm_helpers.config import (
+    FINE_SIZE,
+    PHOTOMETRIC,
+    SolverConfig,
+    resolve_config,
+)
+from epo.lm_helpers.config import (
+    ORIENTED as ORIENTED,
+)
+from epo.lm_helpers.config import (
+    TANGENT as TANGENT,
+)
 from epo.lm_helpers.dense_features import (
+    _PinnedStager,
     dense_feature_maps,
     downsample_feature_maps,
     fit_feature_projection,
@@ -123,7 +139,6 @@ from epo.lm_helpers.oriented import (
     transported_bins,
 )
 from epo.lm_helpers.photo import (
-    PHOTOMETRIC,
     grey_canvas,
     photo_shifts,
     source_profiles,
@@ -160,6 +175,13 @@ from epo.lm_helpers.tangent import (
     site_maps,
     source_shift,
 )
+from epo.lm_helpers.view_references import redrawn_references
+from epo.lm_helpers.visibility import (
+    _affine_bounds,
+    _depth_basis,
+    _fit_depth_affine,
+    visible_edges,
+)
 from epo.losses.dt_loss import compute_distance_field
 from epo.modules.base_module import BaseModule
 from epo.triton_dev.dispatch import dispatch, kernel, on_triton
@@ -168,9 +190,23 @@ retract_triton = kernel("epo.triton_dev.epo_lm", "retract_triton")
 
 logger = logging.getLogger(__name__)
 
+# Minimum informative edges for per-image affine depth transfer.
+_MIN_AFFINE = 50
+# The error of a good depth map (log scale): corrections no larger than this
+# are hardly carried into the fine stage.
+_CARRY_SHRINK = 0.01
 # Per-camera intrinsics, in the order of their blocks in the dense system
 # (``lm_helpers.layout``); ``f`` is optimised as the focal scale ``alpha``.
 _INTRINSICS = ("f", "k1", "k2", "cx", "cy")
+
+# Fixed LM solver parameters.
+_LAMBDA_INIT = 1e-1
+_LAMBDA_MIN = 1e-7
+_LAMBDA_MAX = 1e5
+_RTOL = 1e-4
+_FIX_FIRST_POSE = True
+_CHUNK_ROWS = 512
+_INTRINSICS_FROM = 1
 
 
 def _parse_intrinsic(name, spec):
@@ -204,28 +240,24 @@ def _camera_model_specs(camera_model, specs):
     return specs
 
 
-# polish_map / localize were measured without distortion, principal point, camera prior,
-# multi-start, iteration caps or warm start; a coarse-stage
-# prior would also pull the queries back toward their re-anchored poses.
-_LOCALIZATION_SOLVER = {
-    "tangent": None,  # the query stage keeps the distance-field residual
-    "distortion": False,
-    "principal_point": False,
-    "prior_sigma_px": None,
-    "multi_start": False,
-    "max_coarse_iterations": None,
-    "max_total_iterations": None,
-    "warm_start": False,
-    # The localization solve predates the last-stage defaults; keep it as
-    # measured (fine_edges would also reject its fixed map).
-    "pair_draw": "random",
-    "camera_depth_scale": False,
-    "fine_edges": None,
-    "fine_size": None,
-    "oriented": None,
-    "mutual_check": None,
-    "anneal": 0,
-}
+# Base config for polish_map / localize: no warm start, distortion, principal
+# point, iteration caps, or last-stage extras.
+_LOC_BASE = SolverConfig(
+    clamp_max=(10.0, 3.0),
+    huber_delta=0.5,
+    max_pairs=None,
+    warm_start=False,
+    distortion=False,
+    principal_point=False,
+    max_coarse_iterations=None,
+    max_total_iterations=None,
+    fine_edges=None,
+    fine_size=None,
+    oriented=None,
+    mutual_check=None,
+    anneal=0,
+    tangent=None,
+)
 
 # EPOLM's pair gate (EPO's constructor keeps them off for the Adam loop).
 _GATE_DEFAULTS = {
@@ -238,8 +270,9 @@ _GATE_DEFAULTS = {
 
 # The default edge_gate (EPO._apply_edge_gate): a scene whose median image has
 # under 6000 valid Canny edges at the construction size is extracted again along
-# the threshold ladder ("steps") while the median stays under the cut-off.
-# Read-only.
+# the threshold ladder ("steps") while the median stays under the cut-off. With
+# ``"fine_step": True``, a scene still short after the last step extracts at
+# half those thresholds in the fine stage. Read-only.
 EDGE_GATE = MappingProxyType(
     {
         "median_below": 6000,
@@ -249,25 +282,16 @@ EDGE_GATE = MappingProxyType(
     }
 )
 
-# forward()'s default fine_edges: Canny parameters over EPO's (sigma 2,
-# kernel 9). Read-only, as it is a shared default.
-FINE_EDGES = MappingProxyType({"sigma": 1.33, "kernel_size": 7})
-
 # EPOLM's default images_size (px): VGGT-Omega's native 512 (EPO-GD keeps
 # 518). From a feed-forward dict (``from_ff``) the size of its images.
 IMAGES_SIZE = 512
 
-# forward()'s default fine_size (px): the fine-edge stage at 2x IMAGES_SIZE.
-FINE_SIZE = 1024
+# Edge samples (rows x edges per image) one pass over the fine edges takes at
+# most: past 4096 rows of 12288 edges, every image keeps fewer edges.
+_FINE_SAMPLES = 4096 * 12288
 _FINE_GREY_DEVICE_BUDGET = 1024**3
 _FINE_GREY_HOST_BUDGET = 1024**3
 
-# forward()'s default oriented fields (lm_helpers.oriented). Read-only.
-ORIENTED = MappingProxyType({"bins": 8, "polarity": True, "tol": 2.0})
-# forward(tangent=...) default: the sub-pixel point-to-tangent residual in the
-# anneal stages, with sub-pixel source edges (63 scenes: ETH3D +4.3 AUC@1,
-# TerraSky3D +1.0, Mip-NeRF 360 +0.6, ScanNet++ 0; clean time x1.03-1.08).
-TANGENT = MappingProxyType({"stages": "anneal", "source": True})
 # forward(feature_stage=...) settings (off by default; True = these): a last
 # stage measured by dense features on the edges, after Pixel-Perfect SfM's
 # featuremetric bundle adjustment (Lindenberger et al., ICCV 2021): VGG16
@@ -306,15 +330,11 @@ FEATURE_STAGE = MappingProxyType(
         "pca_center": False,
         "pca_whiten": 0.0,
         "coarse_pass0": None,
+        "levels": (),
         "pair_cutoff": None,
         "corners": FEATURE_CORNERS_DEFAULTS,
     }  # fmt: skip
 )
-# The points forward()'s top_up_at names, where the pairs are counted again
-# (EPOLM.retest_pairs): "warm" (at the top of the solve, after any warm start)
-# and "last" (after the clamp_max[-1] stage, before the fine stage).
-RETEST_POINTS = ("warm", "last")
-TOP_UP_AT = ("warm", "last")
 # EPOLM._block_boost: boost the edge-poor cut camera of opposite-facing blocks.
 BLOCK_BOOST = {"block": True}
 
@@ -495,6 +515,18 @@ def _normalize_scale_q(raw):
     return qs
 
 
+def _parse_feature_levels(raw):
+    """Validate ``feature_stage["levels"]``: increasing shares in ``(0, 1)``."""
+    if raw is None or raw is False:
+        return ()
+    if isinstance(raw, bool):
+        raise ValueError(f"feature_stage['levels'] cannot be bool, got {raw!r}")
+    vals = tuple(float(v) for v in ((raw,) if isinstance(raw, int | float) else raw))
+    if any(not 0 < v < 1 for v in vals) or sorted(set(vals)) != list(vals):
+        raise ValueError(f"levels must increase in (0, 1), got {raw!r}")
+    return vals
+
+
 def _parse_pair_cutoff(raw):
     """Validate and normalise ``feature_stage["pair_cutoff"]``."""
     if raw is None or raw is False:
@@ -597,6 +629,53 @@ def _feature_images(epo, size):
     return [loaded[n]["image"] for n in names]
 
 
+def _pyr_stager(groups, dev):
+    """Two-slot pinned staging buffer for the largest CPU batch in ``groups``."""
+    if dev.type != "cuda":
+        return None
+    cpu = [(s, d, ix) for (s, d, sd, _), ix in groups.items() if sd.type == "cpu"]
+    if not cpu:
+        return None
+    dt = cpu[0][1]
+    el = max(
+        min(len(ix), max(1, (256 << 20) // max(4 * math.prod(s), 1))) * math.prod(s)
+        for s, d, ix in cpu
+        if d == dt
+    )
+    return _PinnedStager(el, dt)
+
+
+def _feature_pyramid(images, levels, device):
+    """Build coarse ``images`` top-down in equal-shape batches on ``device``."""
+    dev, ref_hw = torch.device(device), [im.shape[-2:] for im in images]
+    src_devs = [im.device for im in images]
+    kw = {"mode": "bicubic", "align_corners": False, "antialias": True}
+    cur, out_map = images, {1.0: images}
+    for li, f in enumerate(reversed(levels)):
+        out, groups = [None] * len(images), {}
+        for i, (im, (h, w)) in enumerate(zip(cur, ref_hw, strict=True)):
+            hw = (max(8, round(h * f)), max(8, round(w * f)))
+            groups.setdefault((im.shape, im.dtype, src_devs[i], hw), []).append(i)
+        stager = _pyr_stager(groups, dev) if li == 0 else None
+        for (shape, dtype, _, hw), idxs in groups.items():
+            step = max(1, (256 << 20) // max(4 * math.prod(shape), 1))
+            for j in range(0, len(idxs), step):
+                sub = idxs[j : j + step]
+                batch = [cur[i] for i in sub]
+                if stager is not None:
+                    x_dev = stager.stack_to_device(batch, dev)
+                else:
+                    x_dev = torch.stack(batch).to(dev)
+                y = F.interpolate(x_dev.float(), hw, **kw)
+                del x_dev
+                y = y.clamp(0, 255).round() if dtype == torch.uint8 else y.clamp(0, 1)
+                y = y.to(device=dev, dtype=dtype)
+                for k, i in enumerate(sub):
+                    out[i] = y[k]
+        cur = out_map[f] = out
+    return out_map
+
+
 def _balanced_draw(pairs, n_images, k, gen, weights=None, protect=None):
     """Indices of ``k`` of ``pairs`` (``(M, 2)`` image indices), in their order.
 
@@ -678,17 +757,6 @@ def _drop_small_components(before, new, thin):
     return [p for p in new if size[p[0]] >= 3], [p for p in thin if size[p[0]] >= 3]
 
 
-def _retest_points(top_up_at, mapping):
-    """The points :meth:`EPOLM.forward` counts the pairs again at, none outside a
-    mapping run. An unknown name raises ``ValueError``.
-    """
-    at = tuple(top_up_at or ())
-    bad = [a for a in at if a not in RETEST_POINTS]
-    if bad:
-        raise ValueError(f"re-test points must be among {RETEST_POINTS}, got {bad}")
-    return set(at) if mapping else set()
-
-
 def _top_neighbors(pairs, counts, k):
     """Keep, per query, the ``k`` map pairs with the most projected edges."""
     by_query = {}
@@ -717,9 +785,7 @@ def _warn_orphans(per_query, counts, map_names, gates):
 
 
 def _retract_torch(params, d_cam, d_depth, scale, n_img, n_cam, d_own=None):
-    """``EPOLM._retract`` in plain torch (the arguments of ``retract_triton``,
-    with ``d_depth`` the per-image ``(N, 2)`` step under per-image depth).
-    """
+    """``EPOLM._retract`` in plain torch (the arguments of ``retract_triton``)."""
     dc = (scale * d_cam).to(d_depth.dtype)
     dpose = dc[: 6 * n_img].reshape(n_img, 6)
     dq = rotvec_to_quat(dpose[:, :3])
@@ -742,14 +808,13 @@ def _retract_torch(params, d_cam, d_depth, scale, n_img, n_cam, d_own=None):
         new["c"] = params["c"] + torch.stack(
             [dc[o + 3 * C : o + 4 * C], dc[o + 4 * C : o + 5 * C]], 1
         )
-    key = "a" if "a" in params else "ab"
     step = scale * d_depth
     if d_own is not None:
         if torch.is_tensor(scale):
             step = torch.where(scale > 1.0, step + (1.0 - scale) * d_own, step)
         elif scale > 1.0:
             step = step + (1.0 - scale) * d_own
-    new[key] = params[key] + step
+    new["a"] = params["a"] + step
     return new
 
 
@@ -766,6 +831,7 @@ def _join_prefetch_on_exit(forward):
                 getattr(self, "_fprefetch", None),
             )
             self._prefetch = self._fprefetch = None
+            self._vis = self._vis_pw = self._last_h = self._feature_swapped = None
             for worker in workers:
                 if isinstance(worker, InputPrefetch):
                     worker.join()
@@ -781,29 +847,6 @@ def _default_use_amp(device):
     # EPO.fix_seed selects cuda:0 when the requested device has no index.
     with torch.cuda.device(device.index or 0):
         return torch.cuda.is_bf16_supported()
-
-
-def _robust_affine_fit(A, la, use, iters=4, huber_k=1.345, s_min=1e-3):
-    """Per-image Huber-IRLS affine fit ``la ~ c0 + c1 x + c2 y`` in float64.
-
-    Fits over the ``use`` mask only (zero weight outside it), initialised at
-    the per-image median offset ``(c0, 0, 0)`` and scaled each step by
-    ``1.4826 * MAD(|r|)`` over ``use``. Keeps the ``1e-6`` ridge.
-    """
-    w0 = use.double()
-    eye = 1e-6 * torch.eye(3, device=A.device, dtype=A.dtype)
-    c0 = torch.nanmedian(torch.where(use, la, torch.nan), dim=1).values.nan_to_num(0.0)
-    coef = torch.stack([c0, torch.zeros_like(c0), torch.zeros_like(c0)], dim=-1)
-    for _ in range(iters):
-        res = (la - (A @ coef[..., None])[..., 0]).abs()
-        mad = torch.nanmedian(torch.where(use, res, torch.nan), dim=1).values
-        scale = (1.4826 * mad.nan_to_num(0.0)).clamp(min=s_min)[:, None]
-        w = w0 * (huber_k * scale / res.clamp(min=1e-12)).clamp(max=1.0)
-        Aw = A * w[..., None]
-        H = Aw.transpose(1, 2) @ A + eye
-        rhs = Aw.transpose(1, 2) @ la[..., None]
-        coef = torch.linalg.solve(H, rhs)[..., 0]
-    return coef
 
 
 class EPOLM(EPO):
@@ -852,18 +895,17 @@ class EPOLM(EPO):
       holds it fixed (a fixed ``f`` also stays fixed in the warm start).
 
     The defaults learn all five, the principal point under
-    :meth:`forward`'s ``principal_point_sigma`` prior (the benchmarks assume
-    no calibration). Giving a value is for real cameras with a known
+    :class:`SolverConfig`'s ``principal_point_sigma`` prior (the benchmarks
+    assume no calibration). Giving a value is for real cameras with a known
     calibration.
 
     ``camera_model`` is COLMAP's model refined and exported: ``"RADIAL"``
     (default; ``f, cx, cy, k1, k2``), ``"SIMPLE_RADIAL"`` (``k2`` held at 0)
     or ``"SIMPLE_PINHOLE"`` (``k1``, ``k2`` held at 0); a term the model
     lacks cannot be given. A calibrated camera is ``f={"value": 1432.0,
-    "optim": False}`` and so on. Depth is corrected per edge pixel
-    (default) or per image (``depth="image"`` in :meth:`forward`). Call the
-    instance to optimize, then use the inherited ``to_colmap`` /
-    ``compute_auc`` as usual.
+    "optim": False}`` and so on. Depth is corrected per edge pixel. Call the
+    instance to optimize (optionally with a :class:`SolverConfig`), then use
+    the inherited ``to_colmap`` / ``compute_auc`` as usual.
 
     ``magnified_attach="rows"`` (default; ``None`` disables it): when
     verified cross-camera pairs exceed ``viewgraph_max_magnification``
@@ -872,15 +914,18 @@ class EPOLM(EPO):
     pooled magnified target at a resolution-safe pyramid level ``k``
     (:meth:`_build_level_dts`, with exact ``2^-k`` target principal-point
     Jacobians) and magnified to coarse target at level ``0`` — plus
-    matched-scale feature maps in :meth:`_feature_stage` and a
-    basin-preserving coarse start. Single-camera and scale-compatible scenes
-    (no pairs exceeding the limit) run unchanged.
+    matched-scale feature maps in :meth:`_feature_stage`. Single-camera and
+    scale-compatible scenes (no pairs exceeding the limit) run unchanged.
 
     ``edge_gate`` (default :data:`EDGE_GATE`; ``None`` disables it): the
     scene-level edge-starvation gate of :meth:`EPO._apply_edge_gate`, Canny
     only. Edge-poor scenes (few valid edges per image) gain from lower Canny
     thresholds, edge-rich ones lose a little; the scene's median count picks
-    the thresholds once, for both stages and the fallback's second run.
+    the thresholds once, for both stages and the fallback's second run. With
+    ``"fine_step": True``, if the triggered gate still leaves the median under
+    ``median_below``, the fine stage takes one more step at half the last
+    step's thresholds (unless ``fine_edges`` sets thresholds itself), recorded
+    in ``edge_gate_info``.
 
     ``viewgraph_trees`` (default 10): the fewer pairs link two images, the
     fewer inliers their pair needs (:func:`helpers.reprojection.pair_weights`):
@@ -888,7 +933,7 @@ class EPOLM(EPO):
     ``min_points * m / viewgraph_trees`` round-trip inliers on, a pair that no
     tree takes from ``min_points`` on. The warm start takes the pairs that
     count fully, the solver all of them by weight, counted again at the refined
-    cameras (``forward``'s ``top_up_at``).
+    cameras on mapping runs (:meth:`retest_pairs`).
     """
 
     # The construction's decode also resizes every image to forward()'s
@@ -909,6 +954,7 @@ class EPOLM(EPO):
         magnified_attach="rows",
         canonical_frame=True,
         edge_boost=BLOCK_BOOST,
+        _fine_thresholds=None,
         **kwargs,
     ):
         if magnified_attach not in (None, "rows"):
@@ -926,7 +972,13 @@ class EPOLM(EPO):
         # (no nn.Module state yet).
         object.__setattr__(self, "edge_boost", dict(edge_boost) if edge_boost else None)
         object.__setattr__(self, "_magnified_attach", magnified_attach)
-        for key in ("reconstruction_path", "images_path", "depths_path", "_ff_data"):
+        for key in (
+            "reconstruction_path",
+            "images_path",
+            "depths_path",
+            "_ff_data",
+            "_preloaded",
+        ):
             ctor.pop(key, None)
         warm = warm_start_steps > 0
         # The warm start trains what EPO trains by default; LM needs no grads.
@@ -951,6 +1003,9 @@ class EPOLM(EPO):
         super().__init__(*args, **kwargs)
         if edge_boost and "block" in edge_boost:
             self._block_boost(edge_boost)
+        self._fine_thresholds = (
+            None if _fine_thresholds is None else tuple(_fine_thresholds)
+        )
         if self.edge_gate_info is not None:
             # The scene's decision holds for lm_helpers.fallback's rebuild too.
             ctor["edge_gate"] = None
@@ -960,6 +1015,9 @@ class EPOLM(EPO):
                     for k in ("low_threshold", "high_threshold")
                 }
                 ctor["detector_params"] = {**(ctor.get("detector_params") or {}), **low}
+        fine_th = self._fine_gate_thresholds()
+        if fine_th is not None:
+            ctor["_fine_thresholds"] = fine_th
         self._ctor = ctor
         if canonical_frame:
             self._canonical_frame()
@@ -993,36 +1051,37 @@ class EPOLM(EPO):
         N = self.num_images
         C = self.intrinsics.k_params.shape[0]
         P = self.poses.get_all_matrices().detach()
+        n_edges = self.sampled_depth.depth.shape[1]
         self.lm_params = {
             "q": rotmat_to_quat(P[:, :3, :3]),
             "t": P[:, :3, 3].clone(),
             "alpha": self.intrinsics.params.detach().reshape(-1).clone(),
             "k1": torch.zeros(C, device=self.device, dtype=self.dtype),
             "c": self.intrinsics.k_params[:, 1:3].clone(),
+            "a": torch.zeros(N, n_edges, device=self.device, dtype=self.dtype),
         }
         self._n_pose = 6 * N
         self._n_cam = C
         # poses | alpha | k1 | k2 | cx | cy (one block of C each)
         self.n_cam_params = 6 * N + N_INTR * C
+        self.n_params = self.n_cam_params
+        if not self.sampled_depth.per_pixel:
+            self.sampled_depth = make_depth_module(self, True, grad=False)
         self.lm_distortion = False
         self.intr_optim = dict.fromkeys(_INTRINSICS, True)
         self._intr_act = dict.fromkeys(_INTRINSICS, False)
-        self._intr_from = 0  # forward's intrinsics_from
         self._hold_intr = False  # the intrinsics are held (_coarse_start)
         self._scaled_floor, self._floor_scale = False, None  # _set_floor_scale
         self._fixed_poses = False  # forward's fixed_poses
         self._lm_ext = False  # extended row layout (k2 / principal point move)
         self._smooth_Q = None  # basis of the smooth pose step, when one is on
-        self.lm_compiled = True
+        self._prior_on, self._prior_ref, self._prior_sigma = False, None, None
         self.lm_log = []
         self.last_stage_info = {}  # forward's fine_edges / mutual_check record
-        self._last_drop = None  # the last mutual check's drops (release)
-        self.lm_backend = "triton"
         self._lm_warm = False
         self._on_primed = False  # _oriented_setup's kernel warm-up ran
         self._jac_graphs, self._solve_graph = {}, {}  # _jacobian, _solve
         self.set_fixed_images(None)
-        self.set_depth_mode("pixel")  # forward()'s default
         self.set_pairs(None)
 
     def _set_intrinsics(self, specs):
@@ -1333,7 +1392,13 @@ class EPOLM(EPO):
         self._write_back(self.lm_params)
 
     def polish_map(
-        self, held_out=None, clamp_max=(3.0,), huber_delta=0.5, schedule="pose", **kw
+        self,
+        held_out=None,
+        clamp_max=(3.0,),
+        huber_delta=0.5,
+        schedule="pose",
+        config=None,
+        **forward_kw,
     ):
         """Tighten a converged map with one LM pass before localizing against it.
 
@@ -1350,16 +1415,22 @@ class EPOLM(EPO):
             clamp_max: residual clamp stages in px.
             huber_delta: Huber threshold in px.
             schedule: ``"pose"`` (cameras only) or ``"pose_then_depth"``.
-            **kw: overrides of the solver settings (see :meth:`forward`).
+            config: optional :class:`SolverConfig`, mapping override, or TOML path.
+            **forward_kw: runtime keyword arguments of :meth:`forward`.
 
         Returns:
             The final cost.
         """
-        kw = {"max_pairs": None, **_LOCALIZATION_SOLVER, **kw}
-        return self(
-            dropped_images=held_out, clamp_max=clamp_max, huber_delta=huber_delta,
-            schedule=schedule, **kw,
-        )  # fmt: skip
+        base = _LOC_BASE.replace(
+            clamp_max=clamp_max, huber_delta=huber_delta, schedule=schedule
+        )
+        if config is None:
+            cfg = base
+        elif isinstance(config, Mapping) and "preset" not in config:
+            cfg = base.replace(**config)
+        else:
+            cfg = resolve_config(config)
+        return self(cfg, dropped_images=held_out, **forward_kw)
 
     def _block_boost(self, boost):
         """``edge_boost={"block": True}`` (the default, ``BLOCK_BOOST``): in a
@@ -1417,8 +1488,7 @@ class EPOLM(EPO):
 
     def _reextract_at_construction(self):
         """Extract every image's edges again from the construction's seed
-        (:func:`reextract_edges`'s recipe, at construction: the depth module
-        is the constructor's, since ``depth_mode`` is set by ``forward``).
+        (:func:`reextract_edges`'s recipe, at construction).
         """
         from epo.modules.depth import DepthModule
 
@@ -1440,9 +1510,10 @@ class EPOLM(EPO):
             lr=self.z_lr, grad=self.grad_z, max_num_iterations=self.max_num_iterations,
             warmup_steps=self.warmup_steps, dtype=self.dtype,
         )  # fmt: skip
+        release_captured_graph(getattr(self, "_geometry_graph", None))
         self._geometry_graph = None
 
-    def localize(self, queries, raw, k=3, pair_kw=None, **forward_kw):
+    def localize(self, queries, raw, k=3, pair_kw=None, config=None, **forward_kw):
         """Relocalize depth-less queries against the current map, held fixed.
 
         Call :meth:`polish_map` once on a freshly built map first.
@@ -1461,7 +1532,9 @@ class EPOLM(EPO):
                 feed-forward run the queries' coarse poses come from.
             k: map cameras each query is re-anchored on.
             pair_kw: keyword arguments of :meth:`add_queries`.
-            **forward_kw: overrides of the solver settings (see :meth:`forward`).
+            config: optional :class:`SolverConfig`, mapping override, or TOML path.
+            **forward_kw: runtime keyword arguments of :meth:`forward` (e.g.
+                ``feature_stage``, ``query_depth``).
 
         Returns:
             The final cost; the queries' poses are in ``lm_params`` and the
@@ -1472,11 +1545,15 @@ class EPOLM(EPO):
         q_names = [n for n in names if qmask[self.image_id_map[n]]]
         self.reanchor_queries(q_names, raw, k=k)
         self.add_queries(q_names, **(pair_kw or {}))
-        kw = {"clamp_max": (10.0, 3.0), "huber_delta": 0.5, "max_pairs": None}
-        kw.update(_LOCALIZATION_SOLVER)
-        kw.update(forward_kw)
+        if config is None:
+            cfg = _LOC_BASE
+        elif isinstance(config, Mapping) and "preset" not in config:
+            cfg = _LOC_BASE.replace(**config)
+        else:
+            cfg = resolve_config(config)
         map_names = [n for n in names if not qmask[self.image_id_map[n]]]
-        return self(fixed_images=map_names, query_depth=False, **kw)
+        kw = {"fixed_images": map_names, "query_depth": False, **forward_kw}
+        return self(cfg, **kw)
 
     def _set_viewgraph(self, viewgraph):
         """Replace the viewgraph and the tensors derived from it.
@@ -1515,34 +1592,6 @@ class EPOLM(EPO):
         self.adj_list = adj
         self.images_not_in_viewgraph = set(self.images.keys()) - set(adj.keys())
 
-    def set_depth_mode(self, depth: str):
-        """Select per-image ``(a, b)`` or per-pixel ``a`` depth correction.
-
-        Corrections already accumulated in the current mode are kept, so a
-        second :meth:`forward` continues from the state of the first instead
-        of throwing the map's depth away.
-        """
-        assert depth in ("image", "pixel")
-        key = "a" if depth == "pixel" else "ab"
-        if getattr(self, "depth_mode", None) == depth and key in self.lm_params:
-            return
-        N, P = self.sampled_depth.depth.shape
-        self.lm_params.pop("ab", None)
-        self.lm_params.pop("a", None)
-        if depth == "pixel":
-            self.lm_params["a"] = torch.zeros(
-                N, P, device=self.device, dtype=self.dtype
-            )
-            self.n_params = self.n_cam_params
-        else:
-            self.lm_params["ab"] = torch.zeros(
-                N, 2, device=self.device, dtype=self.dtype
-            )
-            self.n_params = self.n_cam_params + 2 * N
-        if self.sampled_depth.per_pixel != (depth == "pixel"):
-            self.sampled_depth = make_depth_module(self, depth == "pixel", grad=False)
-        self.depth_mode = depth
-
     def _bridge_mask(self, pairs):
         """``(M,)`` bool mask of ``pairs`` (image indices) that are bridges."""
         bridges = getattr(self, "bridge_pairs", None)
@@ -1562,16 +1611,16 @@ class EPOLM(EPO):
         )
         return mask if bool(mask.any()) else None
 
-    def set_pairs(self, max_pairs, draw="random"):
-        """Use the whole viewgraph or a fixed, seeded random subset of pairs.
+    def set_pairs(self, max_pairs):
+        """Use the whole viewgraph or a fixed, seeded balanced subset of pairs.
 
         ``None`` or any non-positive count (e.g. ``-1``) keeps every pair. The
         subset is drawn from a generator seeded with ``self.seed`` on every
         call, so repeated runs on one object see the same pairs.
 
-        ``draw="balanced"`` drops the pairs of the best-connected images
-        first (:func:`_balanced_draw`), so images with few pairs, and a lens
-        with few images, keep theirs; bridge pairs that join components
+        Drops the pairs of the best-connected images first
+        (:func:`_balanced_draw`), so images with few pairs, and a lens with
+        few images, keep theirs; bridge pairs that join components
         (``self.bridge_pairs``) are protected from being dropped.
 
         A pair that touches a dropped image, or that has no free endpoint,
@@ -1589,8 +1638,6 @@ class EPOLM(EPO):
                     "no viewgraph pair connects a free image; the query images "
                     "do not overlap the map"
                 )
-        if draw not in ("random", "balanced"):
-            raise ValueError(f"draw must be 'random' or 'balanced', got {draw!r}")
         keep_att = getattr(self, "_keep_rows", False)
         extra = self._attach_rows() if keep_att else None
         vg_cap = max_pairs if (max_pairs is not None and max_pairs > 0) else None
@@ -1635,16 +1682,13 @@ class EPOLM(EPO):
                 vg = vg[:0]
             else:
                 gen = torch.Generator().manual_seed(self.seed)
-                if draw == "balanced":
-                    W = self._pair_w
-                    w = None if W is None else W[vg[:, 0], vg[:, 1]].cpu()
-                    pairs = vg[:, :2].cpu()
-                    keep = _balanced_draw(
-                        pairs, self.num_images, vg_cap, gen, w,
-                        protect=self._bridge_mask(pairs),
-                    )  # fmt: skip
-                else:
-                    keep = torch.randperm(vg.shape[0], generator=gen)[:vg_cap]
+                W = self._pair_w
+                w = None if W is None else W[vg[:, 0], vg[:, 1]].cpu()
+                pairs = vg[:, :2].cpu()
+                keep = _balanced_draw(
+                    pairs, self.num_images, vg_cap, gen, w,
+                    protect=self._bridge_mask(pairs),
+                )  # fmt: skip
                 vg = vg[keep.to(vg.device)]
         drawn = vg[:, :2]
         if extra is not None and extra.shape[0] > 0:
@@ -1698,14 +1742,13 @@ class EPOLM(EPO):
                     }
                 )
 
-    def _active_mask(self, depth: bool, fix_first_pose: bool) -> torch.Tensor:
-        """Boolean mask of the dense-system parameters the solver may move.
+    def _active_mask(self) -> torch.Tensor:
+        """Boolean mask of the dense-system camera parameters the solver may move.
 
-        A frozen map fixes the gauge on its own, so ``fix_first_pose`` is
-        ignored there. Images that are merely held out (dropped) do not fix
-        it, so the pin then goes to the first image that is actually in the
-        system. A camera's focal scale is frozen as soon as one fixed image
-        uses it: with a shared camera, moving it would move the map.
+        A frozen map fixes the gauge on its own. Images that are merely held out
+        (dropped) do not fix it, so the pin then goes to the first image that is
+        actually in the system. A camera's focal scale is frozen as soon as one
+        fixed image uses it: with a shared camera, moving it would move the map.
         """
         active = torch.ones(self.n_params, dtype=torch.bool, device=self.device)
         fixed = self.fixed_mask
@@ -1716,9 +1759,7 @@ class EPOLM(EPO):
             cam_free[cams[self.free_mask]] = True
             cam_free[cams[fixed & ~self.dropped_mask]] = False
             active[self._n_pose : self.n_cam_params] = cam_free.repeat(N_INTR)
-            if self.depth_mode == "image":
-                active[self.n_cam_params :].view(-1, 2)[fixed] = False
-        if fix_first_pose and not bool((fixed & ~self.dropped_mask).any()):
+        if _FIX_FIRST_POSE and not bool((fixed & ~self.dropped_mask).any()):
             first = int(self.free_mask.nonzero()[0])
             active[6 * first : 6 * first + 6] = False
         if self._fixed_poses:
@@ -1733,8 +1774,6 @@ class EPOLM(EPO):
             for j, name in enumerate(_INTRINSICS):
                 if name in ("cx", "cy"):
                     active[self._n_pose + j * C + c] = False
-        if not depth:
-            active[self.n_cam_params :] = False
         return active
 
     # ------------------------------------------------------------------
@@ -1776,9 +1815,8 @@ class EPOLM(EPO):
             huber_delta=huber_delta,
             min_depth=self.sampled_depth.min_depth,
             chunk_rows=chunk_rows,
-            compiled=self.lm_compiled,
             landmarks=landmarks,
-            backend=self.lm_backend,
+            backend="triton",
             row_cost=row_cost,
             depth_only=depth_only,
             pose_only=pose_only,
@@ -1848,6 +1886,8 @@ class EPOLM(EPO):
             pw = getattr(self, "_pw", None)
             if pw is not None:  # and the lanes' cost weights
                 geo["pw"] = pw
+        if getattr(self, "_vis_pw", None) is not None and fs is None:
+            geo["pw"] = self._vis_pw  # per-lane visibility weights (visible_only)
         if fs is not None:  # the featuremetric stage: features alone, no field
             geo["pad"] = fs["pad"]  # empty; one tensor, so the graphs' key holds
             geo["feat"] = fs
@@ -1907,8 +1947,8 @@ class EPOLM(EPO):
 
         The row kernels skip the edge blocks past it (EPO's padding and
         :meth:`_compact_edges` put the valid edges first). Recomputed only
-        when ``pad`` is replaced or edited in place (the mutual check, the
-        release), so the probe graph keeps reading the same tensor.
+        when ``pad`` is replaced or edited in place (the mutual check), so the
+        probe graph keeps reading the same tensor.
         """
         pad = self.pad_masks.params
         c = getattr(self, "_live", None)
@@ -1965,21 +2005,19 @@ class EPOLM(EPO):
     def _direction(self, state, active, depth_active):
         """LM step ``(delta_cameras, delta_depth)`` for the current state.
 
-        Per-pixel depth: the Schur complement when the depth moves, a
-        camera-only solve while it is frozen. Per-image depth: one dense
-        solve, the ``2N`` depth unknowns being few. With a smooth basis on
-        (the first coarse stage of the smooth start), the frozen-depth pose
-        step is solved in that subspace (:mod:`lm_helpers.smooth`).
+        Uses the Schur complement when the depth moves, and a camera-only
+        solve while it is frozen. With a smooth basis on (the first coarse
+        stage), the frozen-depth pose step is solved in that subspace
+        (:mod:`lm_helpers.smooth`).
         """
-        n_c = self.n_cam_params
         if self._smooth_Q is not None and not depth_active:
             # Solve for the smooth field's coefficients: the system projected
             # by M (full step = M @ coefficients), then mapped back.
             Hs, gs, act, keep = state["H"], state["g"], active, None
             if not self._lm_ext:
                 # No row touches k2 / cx / cy: project over the base layout's
-                # 6N + 2C (+ 2N) unknowns, so the GEMMs keep their shape (and
-                # their summation order).
+                # 6N + 2C unknowns, so the GEMMs keep their shape (and their
+                # summation order).
                 keep = torch.ones_like(active)
                 o = self._n_pose + 2 * self._n_cam
                 keep[o : o + 3 * self._n_cam] = False
@@ -1993,19 +2031,14 @@ class EPOLM(EPO):
                 delta = torch.zeros_like(state["g"]).index_put_(
                     (keep.nonzero().squeeze(1),), delta
                 )
-            if self.depth_mode == "pixel":
-                return delta, torch.zeros_like(state["params"]["a"])
-            return delta[:n_c], delta[n_c:].reshape(self.num_images, 2)
+            return delta, torch.zeros_like(state["params"]["a"])
         idx = state["active_idx"]  # active's indices, one per phase (no sync)
-        if self.depth_mode == "pixel":
-            if depth_active:
-                return self._solve(state, idx, schur=True)
-            if self._scale_active(depth_active):
-                return self._scale_direction(state, active)
-            dc = self._solve(state, idx, schur=False)
-            return dc, torch.zeros_like(state["params"]["a"])
-        delta = solve_damped(state["H"], state["g"], state["lam"], idx)
-        return delta[:n_c], delta[n_c:].reshape(self.num_images, 2)
+        if depth_active:
+            return self._solve(state, idx, schur=True)
+        if self._scale_active(depth_active):
+            return self._scale_direction(state, active)
+        dc = self._solve(state, idx, schur=False)
+        return dc, torch.zeros_like(state["params"]["a"])
 
     def _scale_active(self, depth_active):
         """Whether this frozen-depth solve also moves one depth scale per camera."""
@@ -2355,7 +2388,7 @@ class EPOLM(EPO):
         return torch.tensor(out, dtype=torch.long, device=self.device).view(-1, 5)
 
     def _scale_direction(self, state, active):
-        """Frozen-depth step with one depth scale per lens (``camera_depth_scale``).
+        """Frozen-depth step with one depth scale per lens.
 
         Every edge of a lens's images takes the same step ``s_l`` on its
         correction ``a`` (``z' = z (1 + a)``), so a lens whose 3DFM depth is
@@ -2419,7 +2452,7 @@ class EPOLM(EPO):
         """
         # Float32 per-pixel depth: the kernels give the same values in four
         # launches instead of ~70 (triton_dev.epo_lm).
-        fused = "a" in params and self.dtype == torch.float32
+        fused = self.dtype == torch.float32
         d_own = delta[2].to(self.dtype) if len(delta) > 2 else None
         return dispatch(
             retract_triton, _retract_torch, params, delta[0],
@@ -2496,31 +2529,34 @@ class EPOLM(EPO):
         """
         if a.numel() == 0:
             return
-        pad = self.pad_masks.params
-        xy = self.edges_padded.params.double()
-        hw = self.images_hw.params.double()
-        x = (xy[..., 0] / hw[:, 1:2] - 0.5) * 2
-        y = (xy[..., 1] / hw[:, 0:1] - 0.5) * 2
-        A = torch.stack([torch.ones_like(x), x, y], -1)  # (N, P, 3)
-        la = torch.log1p(a.clamp(min=-0.9).double())
-        ok = pad & torch.isfinite(a) & torch.isfinite(la)
+        ok = self.pad_masks.params & torch.isfinite(a)
         if hasattr(self, "free_mask"):
             ok = ok & self.free_mask[:, None]
-        la0 = torch.where(ok, la, torch.zeros_like(la))
         use = ok
         if h is not None and h.shape == a.shape:
             h_dev = h.to(ok.device)
             inf = ok & torch.isfinite(h_dev) & (h_dev > 0)
-            use = torch.where((inf.sum(1) >= 50)[:, None], inf, ok)
-        coef = _robust_affine_fit(A, la0, use)
-        pred = (A @ coef[..., None])[..., 0]
+            use = torch.where((inf.sum(1) >= _MIN_AFFINE)[:, None], inf, ok)
+        A, coef = _fit_depth_affine(self, a, ok, use)
+        pred, lo, hi = _affine_bounds(A, coef, use)
         if use is not ok:
             has = use.any(dim=1, keepdim=True)
-            lo = torch.where(use, pred, float("inf")).amin(dim=1, keepdim=True)
-            hi = torch.where(use, pred, float("-inf")).amax(dim=1, keepdim=True)
             pred = torch.where(use | ~has, pred, pred.clamp(min=lo, max=hi))
         fit = torch.expm1(pred).to(a.dtype)
         a.copy_(torch.where(ok, fit, a))
+
+    def _stage_weights(self, params, clamp_max, chunk_rows):
+        """Set photometric and visibility per-lane weights for one stage."""
+        self._vis_pw = None
+        self._photo_stage(params, clamp_max, chunk_rows)
+        vis = getattr(self, "_vis", None)
+        if vis is not None and not getattr(self, "_fstage", None):
+            vw = visible_edges(self, params, vis)
+            pw = getattr(self, "_pw", None)
+            if pw is not None and self._site is not None:
+                pw.mul_(vw)
+            else:
+                self._vis_pw = vw
 
     def _refit_depth(self, params, clamp_max, huber_delta, chunk_rows, iters=5):
         """Gauss-Newton on the per-edge depth alone (cameras frozen).
@@ -2547,7 +2583,7 @@ class EPOLM(EPO):
         }
         zero = torch.zeros(self.n_cam_params, dtype=torch.float64, device=self.device)
         lam = 1e-3
-        self._photo_stage(params, clamp_max, chunk_rows)
+        self._stage_weights(params, clamp_max, chunk_rows)
         cost, _, _, land = self._evaluate(
             params, True, landmarks=True, row_cost=None, depth_only=True, **kw
         )
@@ -2572,6 +2608,7 @@ class EPOLM(EPO):
                     )
             else:
                 lam *= 10
+        self._vis_pw = None
         return params
 
     def _write_back(self, params):
@@ -2592,11 +2629,8 @@ class EPOLM(EPO):
         self.intrinsics.k_params[:, 1:3] = params["c"]
         self.intrinsics.update_all_matrices()
         self._write_back_lens(params)
-        if "a" in params:
-            self.sampled_depth.params.data[..., 0] = params["a"]
-            self.sampled_depth.params.data[..., 1] = 0.0
-        else:
-            self.sampled_depth.params.data.copy_(params["ab"])
+        self.sampled_depth.params.data[..., 0] = params["a"]
+        self.sampled_depth.params.data[..., 1] = 0.0
 
     def _write_back_lens(self, params):
         """The radial terms, where the export reads them (``lm_k1``, ``lm_k2``)
@@ -2823,8 +2857,8 @@ class EPOLM(EPO):
         Captured again whenever anything it bakes in changes
         (:func:`lm_helpers.graph.address_key`): the shapes, the clamp /
         Huber threshold, the rows and their weights, levels and bins, the
-        per-image inputs (the fine stage replaces them; the mutual check and
-        the release edit ``pad`` in place, which a replay sees), the cost
+        per-image inputs (the fine stage replaces them; the mutual check
+        edits ``pad`` in place, which a replay sees), the cost
         normaliser or the priors. With ``write_handoff``, captures into a
         separate slot whose kernel populates the persistent featuremetric
         handoff side buffer in place (never returned in graph outputs).
@@ -2926,6 +2960,7 @@ class EPOLM(EPO):
                 and getattr(self, "_fstage", None) is not None
             ),
             int(getattr(self, "_n_lens", 0)),
+            bool(fs is not None and fs.get("row_src", False)),
             bool(
                 fs is None
                 and dt_tgt_eligible(
@@ -2935,15 +2970,20 @@ class EPOLM(EPO):
         )
         return address_key(reads), scalars
 
-    def _drop_graphs(self):
-        """Free the probe, Jacobian and solve graphs, then their shared V."""
+    def _drop_graphs(self, keep_land=False):
+        """Free the probe, Jacobian and solve graphs, then their shared V
+        (unless ``keep_land``).
+        """
         self._graph = self._graph_key = None
         self._graph_h = self._graph_h_key = None
         self._jac_graphs, self._solve_graph = {}, {}
         self._last_h = None
         rows = getattr(self, "_rows", None)
         if rows is not None and "land_buf" in rows:
-            rows["land_buf"].clear()
+            if keep_land:
+                rows["land_buf"].pop("list_gen", None)
+            else:
+                rows["land_buf"].clear()
 
     def _graphs_small(self):
         """Whether Jacobian passes and camera solves replay from CUDA graphs:
@@ -3149,52 +3189,43 @@ class EPOLM(EPO):
             return eager()
         return tuple(step) if schur else step[0]
 
-    def _lm_step(self, state, active, depth_active, cost_kw, opts):
+    def _lm_step(self, state, active, depth_active, cost_kw):
         """One LM iteration on ``state`` (dict); returns ``(accepted, rel)``.
 
         ``state`` carries ``params, cost, H, g, land, lam, scale, probe`` and
-        is updated in place. ``opts`` holds ``line_search, lambda_update,
-        lambda_min``. An accepted step moves ``params``, takes the probe's
-        cost and row costs (``probe``) and drops ``H``, ``g``, ``land``: the
-        caller rebuilds them (:meth:`_refresh`) only if another iteration
-        follows.
+        is updated in place. An accepted step moves ``params``, takes the
+        probe's cost and row costs (``probe``) and drops ``H``, ``g``,
+        ``land``: the caller rebuilds them (:meth:`_refresh`) only if another
+        iteration follows.
         """
         # The line search reads a graphed solve's check with its first probe
         # (one host read for both, the probe queued behind the solve); if
         # the check fails, the probe is dropped and the eager solve runs, as
         # it would have without the deferral.
-        state["defer"] = opts["line_search"]
+        state["defer"] = True
         delta = self._direction(state, active, depth_active)
         fs = getattr(self, "_fstage", None)
         ps = None if fs is None else fs.get("_cur_probe_stats")
         prev_scale = state["scale"]
-        if opts["line_search"]:
-            # The rows and inputs do not change within an iteration: one
-            # walk of them keys this iteration's probe and Jacobian graphs.
-            reads = state["reads"] = self._reads_key()
-            args = (state["params"], delta, state["cost"], state["scale"], cost_kw)
-            found = self._line_search(*args, state.pop("check", None), reads)
-            if found is None:
-                if ps is not None:
-                    ps["N_resolve"] += 1
-                state["eager"] = True
-                delta = self._direction(state, active, depth_active)
-                found = self._line_search(*args[:1], delta, *args[2:], reads=reads)
-            cand, cost_new, state["scale"], probe, (c_new, c_old) = found
-        else:
-            cand, probe = self._retract(state["params"], delta), {}
-            cost_new = self._evaluate(cand, False, row_cost=probe, **cost_kw)[0]
-            # One host read-back per LM iteration, as in NVIDIA's cuVSLAM
-            # bundler and cuNLS minimizer (github.com/nvidia-isaac/cuVSLAM,
-            # github.com/nvidia-isaac/cuNLS); the same float64 ops on the host.
-            c_new, c_old = torch.stack([cost_new, state["cost"]]).tolist()
+        # The rows and inputs do not change within an iteration: one
+        # walk of them keys this iteration's probe and Jacobian graphs.
+        reads = state["reads"] = self._reads_key()
+        args = (state["params"], delta, state["cost"], state["scale"], cost_kw)
+        found = self._line_search(*args, state.pop("check", None), reads)
+        if found is None:
+            if ps is not None:
+                ps["N_resolve"] += 1
+            state["eager"] = True
+            delta = self._direction(state, active, depth_active)
+            found = self._line_search(*args[:1], delta, *args[2:], reads=reads)
+        cand, cost_new, state["scale"], probe, (c_new, c_old) = found
         accepted = c_new < c_old
         if ps is not None:
             ps["N_accepted" if accepted else "N_rejected"] += 1
         ho = None if fs is None else fs.get("handoff")
         if ho is not None:
             cand_gen = ho.pop("_cand_gen", -1)
-            if accepted and opts["line_search"]:
+            if accepted:
                 ho["acc_gen"] = cand_gen
             else:
                 ho["acc_gen"] = -1
@@ -3210,11 +3241,10 @@ class EPOLM(EPO):
             state.pop("_scale_cache", None)
             # Marquardt: trust the Gauss-Newton model more after a success,
             # less after a failure.
-            if opts["lambda_update"]:
-                state["lam"] = max(state["lam"] / 10.0, opts["lambda_min"])
-        elif opts["lambda_update"]:
+            state["lam"] = max(state["lam"] / 10.0, _LAMBDA_MIN)
+        else:
             state["lam"] *= 10.0
-        if not accepted and fs is not None and opts["line_search"]:
+        if not accepted and fs is not None:
             # Do not carry the collapsed shrink floor into the next higher-
             # damping iteration (M1); restart from min(1.0, prev_scale).
             state["scale"] = min(1.0, prev_scale)
@@ -3233,32 +3263,31 @@ class EPOLM(EPO):
 
         Runs the phase schedule (pose, then pose + depth) with the damping and
         line-search scale restarted. A phase ends after two consecutive
-        accepted steps below ``rtol`` relative decrease (or when the damping
-        exceeds ``lambda_max``; with a fixed damping, at the first rejected
-        step); the stage ends with the last phase or at ``step0 + max_iters``.
-        ``auc`` is ``(gt_path, opt, auc_every)``.
+        accepted steps below ``_RTOL`` relative decrease (or when the damping
+        exceeds ``_LAMBDA_MAX``); the stage ends with the last phase or at
+        ``step0 + max_iters``. ``auc`` is ``(gt_path, opt, auc_every)``.
         """
         self._last_h = None
         self._set_floor_scale(params)
         keep_h = o.pop("keep_h", False)
+        chunk_rows = o.get("chunk_rows", _CHUNK_ROWS)
         cost_kw = {
             "clamp_max": clamp_max,
             "huber_delta": o["huber_delta"],
-            "chunk_rows": o["chunk_rows"],
+            "chunk_rows": chunk_rows,
         }
         # Phase 0 moves the cameras only (the depth is frozen and its terms
         # are not even built); phase 1 also moves the per-edge depth.
         phase = 1 if o["schedule"] == "joint" and self._depth_free else 0
-        fix = o["fix_first_pose"]
-        active = self._active_mask(depth=phase == 1, fix_first_pose=fix)
+        active = self._active_mask()
         land_on, scale_on = self._phase_land_mode(phase, keep_h=keep_h)
-        self._photo_stage(params, clamp_max, o["chunk_rows"])
+        self._stage_weights(params, clamp_max, chunk_rows)
         cost, H, g, land = self._jacobian(
             params, land_on, None, cost_kw, scale_only=scale_on
         )
         st = {"params": params, "cost": cost, "H": H, "g": g, "land": land}
         st.update(probe=None, active_idx=active.nonzero().squeeze(1))
-        st.update(lam=o["lambda_init"], scale=1.0, n_small=0)
+        st.update(lam=_LAMBDA_INIT, scale=1.0, n_small=0)
         self.loss_list.append(float(cost))
         auc_time, step = 0.0, step0
         # The logged costs stay on the device until the stage ends (a copy,
@@ -3269,8 +3298,10 @@ class EPOLM(EPO):
         for step in range(step0 + 1, step0 + max_iters + 1):
             if keep_h and st["land"] is not None and "h" in st["land"]:
                 last_h = st["land"]["h"]
-            accepted, rel = self._lm_step(st, active, phase == 1, cost_kw, o)
-            phase_done, switch = self._phase_end(st, accepted, rel, phase, o)
+            accepted, rel = self._lm_step(st, active, phase == 1, cost_kw)
+            phase_done, switch = self._phase_end(
+                st, accepted, rel, phase, o["schedule"]
+            )
             more = step < step0 + max_iters  # another iteration may follow
             if accepted:
                 # The system is built only when another iteration follows, as
@@ -3291,7 +3322,7 @@ class EPOLM(EPO):
                 if not switch:
                     break
                 phase = 1
-                active = self._depth_phase(st, more, fix, cost_kw, o["lambda_init"])
+                active = self._depth_phase(st, more, cost_kw)
         if keep_h:
             if st["land"] is not None and "h" in st["land"]:
                 last_h = st["land"]["h"]
@@ -3301,20 +3332,21 @@ class EPOLM(EPO):
         self.loss_list += values
         for i, c in enumerate(values, n0):
             self.lm_log[i] = (*self.lm_log[i][:4], c, *self.lm_log[i][5:])
+        self._vis_pw = None
         return st["params"], step, auc_time
 
-    def _phase_end(self, st, accepted, rel, phase, o):
+    def _phase_end(self, st, accepted, rel, phase, schedule):
         """Whether the phase ends after this step, and whether the depth
         phase follows it; counts the small steps in ``st["n_small"]``.
 
         Converged: two accepted steps in a row, each lowering the cost by
-        less than rtol (relative), or the damping blew up (stuck).
+        less than ``_RTOL`` (relative), or the damping blew up (stuck).
         """
-        st["n_small"] = st["n_small"] + 1 if accepted and rel < o["rtol"] else 0
-        stuck = not o["lambda_update"] or st["lam"] > o["lambda_max"]
+        st["n_small"] = st["n_small"] + 1 if accepted and rel < _RTOL else 0
+        stuck = st["lam"] > _LAMBDA_MAX
         done = st["n_small"] >= 2 or (not accepted and stuck)
         switch = done and phase == 0 and self._depth_free
-        return done, switch and o["schedule"] != "pose"
+        return done, switch and schedule != "pose"
 
     def _refresh(self, st, phase, build, switch, cost_kw, keep_h=False):
         """After an accepted step: the cost at the new point, and the system
@@ -3327,7 +3359,7 @@ class EPOLM(EPO):
         phase ``switch`` the pass is built with the full depth terms.
         """
         cur = self._phase_land_mode(phase, keep_h=keep_h)
-        dst = (True, False) if (switch and self.depth_mode == "pixel") else cur
+        dst = (True, False) if switch else cur
         # Off Triton, scale_only falls back to full landmarks, so a switch keeps
         # the same pass semantics without re-evaluating _pass_cost.
         eff_cur = (
@@ -3367,14 +3399,14 @@ class EPOLM(EPO):
 
     def _triton_rows(self):
         """Whether :func:`lm_system` runs the Triton row kernels (as it decides)."""
-        fused = self.lm_backend == "triton" and self.depth_mode == "pixel"
+        fused = True
         fs = getattr(self, "_fstage", None)
         if fs is not None and "maps" in fs:
             c = int(fs["maps"].shape[-1])
-            fused = fused and c > 0 and (c & (c - 1) == 0)
+            fused = c > 0 and (c & (c - 1) == 0)
         return on_triton(self.edges_padded.params, when=fused)
 
-    def _depth_phase(self, st, more, fix, cost_kw, lambda_init):
+    def _depth_phase(self, st, more, cost_kw):
         """Pose phase done: free the depth, restart damping and step length,
         and give ``st`` the system with the depth terms; returns the new
         active mask.
@@ -3384,165 +3416,33 @@ class EPOLM(EPO):
         otherwise (including after a ``scale_only`` pose phase) it is rebuilt,
         unless no iteration follows.
         """
-        st["lam"], st["scale"], st["n_small"] = lambda_init, 1.0, 0
-        if (
-            more
-            and self.depth_mode == "pixel"
-            and (st["land"] is None or "V" not in st["land"])
-        ):
+        st["lam"], st["scale"], st["n_small"] = _LAMBDA_INIT, 1.0, 0
+        if more and (st["land"] is None or "V" not in st["land"]):
             _, st["H"], st["g"], st["land"] = self._jacobian(
                 st["params"], True, None, cost_kw
             )
             st.pop("_scale_cache", None)
-        active = self._active_mask(depth=True, fix_first_pose=fix)
+        active = self._active_mask()
         st["active_idx"] = active.nonzero().squeeze(1)
         return active
 
-    def _run_coarse(self, params, clamps, starts, caps, auc, opts, mutual=None):
-        """The coarse clamp stages (all but the last) from every start.
+    def _run_coarse(self, params, clamps, smooth, caps, auc, opts):
+        """Run the coarse clamp stages (all but the last).
 
-        ``starts`` holds, per start, whether its first stage takes smooth
-        pose steps (``multi_start`` in :meth:`forward`). Every start runs
-        from ``params`` within ``caps = (per stage, per start, total)``
-        iterations, with the camera prior on; with several starts,
-        :meth:`_select_start` picks the one with the lowest cost on one
-        common edge set and the field the next stage uses (``mutual``:
-        forward's ``mutual_check``). Returns ``(params, step, auc_time)``,
-        ``step`` counting the iterations of every start.
+        ``smooth`` restricts the first stage's pose steps to a smooth field of
+        the camera centres (:mod:`lm_helpers.smooth`). Runs within
+        ``caps = (per_stage, coarse, total)`` iterations. Returns
+        ``(params, step, auc_time)``.
         """
-        self._prior_on = False
         if len(clamps) < 2:
             return params, 0, 0.0
         o = dict(opts, schedule="pose") if opts["schedule"] == "depth_last" else opts
-        kw = {"clamp_max": clamps[-1], "huber_delta": o["huber_delta"]}
-        kw["chunk_rows"] = o["chunk_rows"]
-        cands, step, auc_time = [], 0, 0.0
-        for smooth in starts:
-            self._prior_on = self._prior_ref is not None
-            p, step, dt = self._coarse_start(
-                params, clamps[:-1], smooth, step, caps, auc, o
-            )
-            self._prior_on = False
-            auc_time += dt
-            cands.append(p)
-        # Basin-preserving candidate for multi-scale scenes: when high-scale
-        # cross-camera pairs were routed to matched-scale rows, also compete
-        # the unperturbed pre-GD initialization polished directly at the final
-        # coarse clamp so accurate initializations cannot be yanked into wide-
-        # clamp clutter false minima.
-        raw_snap = getattr(self, "_raw_params_snap", None)
-        if getattr(self, "_mag", None) is not None and raw_snap is not None:
-            raw_iters = min(20, caps[0], caps[2] - step)
-            if raw_iters > 0:
-                raw_p = {k: v.clone() for k, v in raw_snap.items()}
-                for k in params:
-                    if k not in raw_p:
-                        raw_p[k] = params[k].clone()
-                prev_hold = getattr(self, "_hold_intr", False)
-                self._hold_intr = False
-                self._prior_on = False
-                p_raw, step, dt = self._run_stage(
-                    raw_p, clamps[-1], len(clamps) - 1, step, raw_iters, auc, **o
-                )
-                self._hold_intr = prev_hold
-                auc_time += dt
-                cands.append(p_raw)
-        self._raw_params_snap = None
-        best = self._select_start(cands, kw, mutual) if len(cands) > 1 else cands[0]
-        return best, step, auc_time
-
-    def _prepare_start_fields(self, cands, kw):
-        """Build oriented fields and per-start bins for :meth:`_select_start`.
-
-        Returns ``None`` when the last stage runs on isotropic fields
-        (``oriented`` is None or ``from == "fine"``). Otherwise builds the
-        fields once, computes per-start bins, primes the oriented kernels
-        outside the timing, and activates ``self._on`` for start 0.
-        """
-        cfg = getattr(self, "_on_cfg", None)
-        if cfg is None or cfg.get("from") == "fine":
-            return None
-        K, pol, tol = cfg["bins"], cfg.get("polarity", True), cfg.get("tol", 2.0)
-        self._sync()
-        t0 = time.perf_counter()
-        self._on = None
-        fields, normals = self._build_oriented_fields(cfg)
-        base, zmin = self._geo(), self.sampled_depth.min_depth
-        bins = [
-            transported_bins(p, base, self._rows, normals, K, pol, zmin) for p in cands
-        ]
-        self._sync()
-        if hasattr(self, "rx_info"):
-            self.rx_info["t_oriented"] = time.perf_counter() - t0
-        self._on = {
-            "fields": fields, "normals": normals, "bins": bins[0], "k": K, "pol": pol,
-        }  # fmt: skip
-        self._prime_oriented(cands[0], kw)
-        return {
-            "fields": fields, "normals": normals, "bins": bins,
-            "k": K, "pol": pol, "tol": tol,
-        }  # fmt: skip
-
-    def _common_start_mask(self, cands, mutual, on):
-        """Union of edges kept by the hard mutual check across ``cands``.
-
-        Note: :func:`lm_helpers.mutual.mutual_drop` returns ``False`` for an
-        edge with zero in-bounds rows (``tot == 0``), so an out-of-frame start
-        counts that edge as kept and leaves it in the union.
-        """
-        m_opts = {} if mutual is True else mutual
-        drop_all = None
-        for i, p in enumerate(cands):
-            if on is not None:
-                self._on["bins"] = on["bins"][i]
-            drop = self._mutual_mask(p, m_opts)
-            drop_all = drop if drop_all is None else drop_all & drop
-        return self.pad_masks.params & ~drop_all
-
-    def _select_start(self, cands, kw, mutual):
-        """Pick the coarse start with the lowest last-stage-style cost.
-
-        Scores every start on the same objective: cameras only, at the last
-        clamp, on the oriented fields when the last stage uses them (otherwise
-        isotropic), and on one common edge set -- the union of the edges the
-        hard mutual check keeps across starts (all edges when ``mutual`` is
-        None). Scoring on one common set stops a start from lowering its mean
-        row cost (or reaching zero on an all-dropped image) by failing more
-        edges, while still discarding edges that fail every start (ETH3D
-        lounge: 45.8 -> 86.1 AUC@5). The pad masks and ``_on`` are restored on
-        exit; any oriented fields built here are cached in ``_on_cache`` for
-        :meth:`_oriented_setup`.
-        """
-        pad = self.pad_masks.params if mutual is not None else None
-        keep = pad.clone() if pad is not None else None
-        on, best = None, None
-        try:
-            on = self._prepare_start_fields(cands, kw)
-            if pad is not None:
-                pad.copy_(self._common_start_mask(cands, mutual, on))
-            for i, p in enumerate(cands):
-                if on is not None:
-                    self._on["bins"] = on["bins"][i]
-                cost = float(self._evaluate(p, False, **kw)[0])
-                if best is None or cost < best[0]:
-                    best = (cost, i)
-        finally:
-            if keep is not None:
-                pad.copy_(keep)
-            self._on = None
-        idx = best[1]
-        if on is not None:
-            self._on_cache = {
-                **on, "bins": on["bins"][idx], "params": cands[idx],
-                "rows": self._rows, "edges": self.edges_padded.params,
-                "dt": self.dt_fields.params,
-            }  # fmt: skip
-        return cands[idx]
+        return self._coarse_start(params, clamps[:-1], smooth, 0, caps, auc, o)
 
     def _coarse_start(self, params, clamps, smooth, step, caps, auc, opts):
-        """One start's coarse stages; returns ``(params, step, auc_time)``."""
-        per_stage, per_start, total = caps
-        end, auc_time = min(step + per_start, total), 0.0
+        """Run the coarse stages; returns ``(params, step, auc_time)``."""
+        per_stage, coarse, total = caps
+        end, auc_time = min(step + coarse, total), 0.0
         for stage, clamp in enumerate(clamps):
             iters = min(per_stage, end - step)
             if iters <= 0:
@@ -3551,7 +3451,7 @@ class EPOLM(EPO):
             # built from the poses that stage starts from.
             if smooth and stage == 0:
                 self._smooth_Q = smooth_basis(quat_to_rotmat(params["q"]), params["t"])
-            self._hold_intr = stage < self._intr_from
+            self._hold_intr = stage < _INTRINSICS_FROM
             params, step, dt = self._run_stage(
                 params, clamp, stage, step, iters, auc, **opts
             )
@@ -3560,18 +3460,11 @@ class EPOLM(EPO):
             auc_time += dt
         return params, step, auc_time
 
-    def _check_last_stage_options(
-        self, depth, fine_edges, mutual, release=False, oriented=None,
-        backend="triton",
-    ):  # fmt: skip
+    def _check_last_stage_options(self, fine_edges, mutual, oriented=None):
         """Reject bad last-stage options before any work (see :meth:`forward`)."""
         canny = isinstance(self.edge_extractor, CannyEdgeDetector)
-        if oriented is not None and (depth != "pixel" or not canny):
-            raise ValueError("oriented: Canny edges and depth='pixel' only")
-        if (fine_edges is not None or mutual is not None or release) and (
-            depth != "pixel"
-        ):
-            raise ValueError("fine_edges / mutual_check / release need depth='pixel'")
+        if oriented is not None and not canny:
+            raise ValueError("oriented: Canny edges only")
         if fine_edges is not None and bool(self.fixed_mask.any()):
             raise ValueError("fine_edges re-extracts every image: no fixed images")
         if fine_edges is not None and not canny:
@@ -3579,7 +3472,7 @@ class EPOLM(EPO):
         if not (
             mutual is None
             or mutual is True
-            or (isinstance(mutual, dict) and set(mutual) <= {"tau0", "kpar", "soft"})
+            or (isinstance(mutual, Mapping) and set(mutual) <= {"tau0", "kpar", "soft"})
         ):
             raise ValueError(
                 f"mutual_check: None, True or tau0 / kpar / soft, got {mutual!r}"
@@ -3611,8 +3504,6 @@ class EPOLM(EPO):
             raise ValueError("tangent stages must be 'last', 'fine' or 'anneal'")
         if cfg.get("stages") == "fine" and fine_edges is None:
             raise ValueError("tangent stages='fine' needs fine_edges")
-        if self.depth_mode != "pixel":
-            raise ValueError("tangent needs depth='pixel'")
         if not isinstance(self.edge_extractor, CannyEdgeDetector):
             raise ValueError(
                 "tangent reads the Canny front end: build with detector='canny'"
@@ -3661,40 +3552,23 @@ class EPOLM(EPO):
             xy += source_shift(self._site, xy, pad)
         self._sync()
         self.rx_info[prefix + "t_tangent"] = time.perf_counter() - t0
-        pkey = self._triton_prime_key(params)
+        ph_cfg = getattr(self, "_ph_cfg", None)
+        vis_on = getattr(self, "_vis", None) is not None and (
+            ph_cfg is None or ph_cfg.get("weight") is None
+        )
+        pkey = self._triton_prime_key(params, vis_pw=vis_on)
         if pkey is None or pkey not in _TRITON_PRIMED:
             t1 = time.perf_counter()
-            kw = {"clamp_max": clamp, "huber_delta": opts["huber_delta"]}
-            kw["chunk_rows"] = opts["chunk_rows"]
-            self._evaluate(params, True, landmarks=True, **kw)
-            self._evaluate(params, False, **kw)
-            self._evaluate(params, True, landmarks=False, **kw)
-            if (
-                self._triton_rows()
-                and getattr(self, "_cam_scale", False)
-                and getattr(self, "_fstage", None) is None
-                and getattr(self, "_img_lens", None) is not None
-            ):
-                self._evaluate(params, True, landmarks=False, scale_only=True, **kw)
+            kw = {
+                "clamp_max": clamp,
+                "huber_delta": opts["huber_delta"],
+                "chunk_rows": opts.get("chunk_rows", _CHUNK_ROWS),
+            }
+            self._prime_kernels(params, kw, vis_on)
             if pkey is not None:
                 _TRITON_PRIMED.add(pkey)
             self._sync()
             self._on_untimed += time.perf_counter() - t1
-
-    def _append_oriented_levels(self, fields, cfg):
-        """Append ``magnified_attach``'s level-slot oriented fields if present."""
-        if getattr(self, "_lvl_dt", None) is None or not self._lvl_src:
-            return fields
-        canny = self.edge_extractor.canny
-        K, pol, tol = cfg["bins"], cfg.get("polarity", True), cfg.get("tol", 2.0)
-        hw = self.dt_fields.params.shape[-2:]
-        # magnified_attach's level slots get their own K oriented fields
-        # (same rule as an image), after the images' N K: a level row's
-        # field is (N + slot) K + bin, as its isotropic one is N + slot.
-        lvl = oriented_level_fields(
-            self._lvl_src, K, pol, tol, canny.sigma[0], canny.kernel_size[0], hw
-        )
-        return torch.cat([fields, lvl])
 
     def _build_oriented_fields(self, cfg, prefix=""):
         """Build the binned oriented fields and source edge normals for ``cfg``."""
@@ -3706,9 +3580,49 @@ class EPOLM(EPO):
         )
         if prefix == "fine_" and not getattr(self, "_fine_grey_for_tangent", False):
             self._fine_grey = None
-        return self._append_oriented_levels(fields, cfg), normals
+        if getattr(self, "_lvl_dt", None) is not None and self._lvl_src:
+            # magnified_attach's level slots get their own K oriented fields
+            # (same rule as an image), after the images' N K: a level row's
+            # field is (N + slot) K + bin, as its isotropic one is N + slot.
+            lvl = oriented_level_fields(
+                self._lvl_src, K, pol, tol, canny.sigma[0], canny.kernel_size[0], hw
+            )
+            fields = torch.cat([fields, lvl])
+        return fields, normals
 
-    def _triton_prime_key(self, params):
+    @contextmanager
+    def _prime_vis_pw(self, enable):
+        """Temporarily set a dummy ``uint8`` visibility-weight mask for priming."""
+        need = enable and getattr(self, "_vis_pw", None) is None
+        if need:
+            edges = self.edges_padded.params
+            shape = (int(self._rows["src"].shape[0]), int(edges.shape[1]))
+            self._vis_pw = torch.ones(shape, dtype=torch.uint8, device=edges.device)
+        try:
+            yield
+        finally:
+            if need:
+                self._vis_pw = None
+
+    def _prime_kernels(self, params, kw, vis_on, depth_only=False):
+        """Run the active solver passes once under optional visibility priming."""
+        with self._prime_vis_pw(vis_on):
+            land = self._depth_free if depth_only else True
+            self._evaluate(params, True, landmarks=land, **kw)
+            self._evaluate(params, False, **kw)
+            if not depth_only or self._depth_free:
+                self._evaluate(params, True, landmarks=False, **kw)
+                if depth_only and self._triton_rows():
+                    self._evaluate(params, True, landmarks=True, depth_only=True, **kw)
+                if (
+                    self._triton_rows()
+                    and getattr(self, "_cam_scale", False)
+                    and getattr(self, "_fstage", None) is None
+                    and getattr(self, "_img_lens", None) is not None
+                ):
+                    self._evaluate(params, True, landmarks=False, scale_only=True, **kw)
+
+    def _triton_prime_key(self, params, vis_pw=False):
         """Process-wide Triton kernel specialization key, or ``None`` off Triton."""
         if not self._triton_rows():
             return None
@@ -3720,7 +3634,15 @@ class EPOLM(EPO):
         site = getattr(self, "_site", None)
         has_site = site is not None
         has_ph = has_site and getattr(self, "_ph", None) is not None and fs is None
-        has_pw = has_ph and getattr(self, "_pw", None) is not None
+        vis = getattr(self, "_vis_pw", None) if fs is None else None
+        if vis is not None:
+            pw_dtype = vis.dtype
+        elif vis_pw and fs is None:
+            pw_dtype = torch.uint8
+        elif has_ph and getattr(self, "_pw", None) is not None:
+            pw_dtype = self._pw.dtype
+        else:
+            pw_dtype = None
         dt_tgt = (fs is None) and dt_tgt_eligible(dt, dt_k, site)
         groups = self._rows["groups"]
         uniform_free = all(g[3] for g in groups) or not any(g[3] for g in groups)
@@ -3736,12 +3658,13 @@ class EPOLM(EPO):
             dt_k,
             has_site,
             has_ph,
-            has_pw,
+            pw_dtype,
             getattr(self, "_edge_w", None) is not None and fs is None,
             fs is not None,
             feat_c,
             fs is not None and fs.get("list") is not None,
             fs is not None and fs.get("ray_x") is not None,
+            fs is not None and bool(fs.get("row_src", False)),
             bool(getattr(self, "_depth_free", False)),
             uniform_free,
             dt_tgt,
@@ -3752,11 +3675,12 @@ class EPOLM(EPO):
 
     def _prime_oriented(self, params, kw):
         """Warm up the oriented row kernels once per specialization, outside timing."""
+        vis_on = getattr(self, "_vis", None) is not None
+        pkey = self._triton_prime_key(params, vis_pw=vis_on)
         if getattr(self, "_on_primed", False):
             prev_key = getattr(self, "_on_primed_key", None)
-            if prev_key is None or prev_key == self._triton_prime_key(params):
+            if prev_key is None or prev_key == pkey:
                 return
-        pkey = self._triton_prime_key(params)
         if pkey is not None and pkey in _TRITON_PRIMED:
             self._on_primed = True
             self._on_primed_key = pkey
@@ -3766,16 +3690,7 @@ class EPOLM(EPO):
         # Prime the active kernel specialization (direct blocks below the
         # per-target byte gate, target-major DT adjoint at or above it) once
         # per process so transitions like 512 px -> 1024 px fine stay untimed.
-        self._evaluate(params, True, landmarks=True, **kw)
-        self._evaluate(params, False, **kw)
-        self._evaluate(params, True, landmarks=False, **kw)
-        if (
-            self._triton_rows()
-            and getattr(self, "_cam_scale", False)
-            and getattr(self, "_fstage", None) is None
-            and getattr(self, "_img_lens", None) is not None
-        ):
-            self._evaluate(params, True, landmarks=False, scale_only=True, **kw)
+        self._prime_kernels(params, kw, vis_on)
         if pkey is not None:
             _TRITON_PRIMED.add(pkey)
         self._on_primed = True
@@ -3783,47 +3698,13 @@ class EPOLM(EPO):
         self._sync()
         self._on_untimed = getattr(self, "_on_untimed", 0.0) + time.perf_counter() - t0
 
-    def _oriented_fields_and_bins(self, params, base, cfg, prefix):
-        """Oriented ``(fields, normals, bins, hit)`` for ``prefix``'s stage.
-
-        Reuses ``_on_cache`` from :meth:`_select_start` on the last stage when
-        the edges and config match, extending level fields and recomputing bins
-        if ``magnified_attach`` updated the rows in between.
-        """
-        K, pol, tol = cfg["bins"], cfg.get("polarity", True), cfg.get("tol", 2.0)
-        cache = getattr(self, "_on_cache", None)
-        self._on_cache = None
-        hit = (
-            prefix == ""
-            and cache is not None
-            and cache["edges"] is self.edges_padded.params
-            and cache["dt"] is self.dt_fields.params
-            and (cache["k"], cache["pol"], cache["tol"]) == (K, pol, tol)
-        )
-        zmin = self.sampled_depth.min_depth
-        if hit:
-            fields, normals = cache["fields"], cache["normals"]
-            same = cache["rows"] is self._rows and cache["params"] is params
-            bins = cache["bins"] if same else None
-            del cache
-            if fields.shape[0] == normals.shape[0] * K:
-                fields = self._append_oriented_levels(fields, cfg)
-            if bins is None:
-                bins = transported_bins(params, base, self._rows, normals, K, pol, zmin)
-            return fields, normals, bins, True
-        del cache
-        fields, normals = self._build_oriented_fields(cfg, prefix)
-        bins = transported_bins(params, base, self._rows, normals, K, pol, zmin)
-        return fields, normals, bins, False
-
     def _oriented_setup(self, params, clamp, opts, prefix):
         """Switch the precise stages to oriented fields (``oriented``).
 
         Builds the binned fields of the current edges and the per-row bins at
-        ``params`` (:mod:`lm_helpers.oriented`), or reuses those built for
-        coarse-start selection (:meth:`_select_start`), timed as optimisation
-        into ``rx_info[prefix + "t_oriented"]``; the kernel warm-up for the
-        new specialisation and the association diagnostic are left out of the
+        ``params`` (:mod:`lm_helpers.oriented`), timed as optimisation into
+        ``rx_info[prefix + "t_oriented"]``; the kernel warm-up for the new
+        specialisation and the association diagnostic are left out of the
         timing (``_on_untimed``).
         """
         cfg = getattr(self, "_on_cfg", None)
@@ -3834,13 +3715,10 @@ class EPOLM(EPO):
         t0 = time.perf_counter()
         self._on = None
         base, zmin = self._geo(), self.sampled_depth.min_depth
-        fields, normals, bins, hit = self._oriented_fields_and_bins(
-            params, base, cfg, prefix
-        )
+        fields, normals = self._build_oriented_fields(cfg, prefix)
+        bins = transported_bins(params, base, self._rows, normals, K, pol, zmin)
         self._sync()
-        dt = time.perf_counter() - t0
-        key = prefix + "t_oriented"
-        self.rx_info[key] = self.rx_info.get(key, 0.0) + dt if hit else dt
+        self.rx_info[prefix + "t_oriented"] = time.perf_counter() - t0
         if "on_moved_frac" not in self.rx_info:
             t1 = time.perf_counter()
             diag = association_diag(
@@ -3852,8 +3730,11 @@ class EPOLM(EPO):
         self._on = {
             "fields": fields, "normals": normals, "bins": bins, "k": K, "pol": pol,
         }  # fmt: skip
-        kw = {"clamp_max": clamp, "huber_delta": opts["huber_delta"]}
-        kw["chunk_rows"] = opts["chunk_rows"]
+        kw = {
+            "clamp_max": clamp,
+            "huber_delta": opts["huber_delta"],
+            "chunk_rows": opts.get("chunk_rows", _CHUNK_ROWS),
+        }
         self._prime_oriented(params, kw)
 
     def _oriented_rebin(self, params):
@@ -3877,7 +3758,7 @@ class EPOLM(EPO):
         with ``soft`` the soft check's per-edge weights.
 
         See :mod:`lm_helpers.mutual`; ``opts`` are its ``tau0`` / ``kpar``
-        (``soft`` there is ignored: the start choice uses the hard check).
+        (``soft`` is ignored).
         """
         opts = {k: v for k, v in opts.items() if k != "soft"}
         names = sorted(self.image_id_map, key=self.image_id_map.get)
@@ -3909,7 +3790,6 @@ class EPOLM(EPO):
             drop = self._mutual_mask(params, opts)
         frac = int(drop.sum()) / max(int(pad.sum()), 1)
         pad &= ~drop  # in place: _geo(), the export and the MRE read it
-        self._last_drop = drop  # for release (forward)
         return frac
 
     def _compact_edges(self, params):
@@ -3922,15 +3802,11 @@ class EPOLM(EPO):
         padded to a multiple of 16 (64-byte aligned rows), and the row
         kernels skip the blocks past an image's last kept edge
         (``geo["live"]``). Every per-edge tensor moves alike, so the cost is
-        the same sum in another order. With a release pending the dropped
-        edges stay (it counts them again). Returns ``params`` with ``a``
-        moved.
+        the same sum in another order. Returns ``params`` with ``a`` moved.
         """
-        pad, drop = self.pad_masks.params, self._last_drop
-        releasing = getattr(self, "_releasing", False)
-        keep = pad | drop if releasing and drop is not None else pad
-        n = int(keep.sum(1).max())  # one host read per stage
-        order = torch.argsort((~keep).to(torch.uint8), dim=1, stable=True)
+        pad = self.pad_masks.params
+        n = int(pad.sum(1).max())  # one host read per stage
+        order = torch.argsort((~pad).to(torch.uint8), dim=1, stable=True)
         order = order[:, : n + (-n % 16)]
 
         def take(x):  # (N, P, ...) -> (N, len(order), ...): lanes in order
@@ -3945,8 +3821,6 @@ class EPOLM(EPO):
         a = take(params["a"])
         same = self.lm_params["a"] is params["a"]
         self.lm_params["a"] = a if same else take(self.lm_params["a"])
-        if drop is not None:
-            self._last_drop = take(drop)
         if getattr(self, "_edge_w", None) is not None:
             self._edge_w = take(self._edge_w)
         if getattr(self, "_on", None) is not None:  # oriented: normals, bins
@@ -3959,6 +3833,7 @@ class EPOLM(EPO):
             self._on = {**on, "normals": take(on["normals"]), "bins": bins}
         self._compact_image_dicts()
         self.max_edges = order.shape[1]
+        release_captured_graph(getattr(self, "_geometry_graph", None))
         self._geometry_graph = None  # the warm start's graph read the old edges
         self._drop_graphs()  # they read the old edges
         return {**params, "a": a}
@@ -3976,44 +3851,27 @@ class EPOLM(EPO):
             for i, n in enumerate(names):
                 self.images[n][key] = x[i]
 
-    def _release(self, params):
-        """Undo the last mutual check; keep each image's median depth correction.
-
-        The per-edge correction ``a`` becomes, on every edge of an image, its
-        median over the edges the image kept (0 for an image without any), and
-        the edges the last :meth:`_mutual_check` dropped count again. Returns
-        the new ``params``. See ``release`` in :meth:`forward`.
-        """
-        pad = self.pad_masks.params
-        a = torch.where(pad, params["a"], torch.nan)
-        med = torch.nanmedian(a, dim=1).values.nan_to_num(0.0)
-        if self._last_drop is not None:
-            pad |= self._last_drop  # in place, like the check itself
-            self._last_drop = None
-        self._edge_w = None
-        return {**params, "a": med[:, None].expand_as(params["a"]).contiguous()}
-
     def retest_pairs(self, params=None, magnification=True):
         """Count the pairs again at the current cameras and update the pair
         list and its weights in place; callable at any moment.
 
-        Inside :meth:`forward` it runs at the ``top_up_at`` points; it can
-        also be called between calls. ``params`` defaults to the current LM
-        state. The viewgraph, the pair weights, the LM rows (drawn with the
-        current or last ``forward``'s ``max_pairs`` / ``pair_draw``) and the
-        per-row oriented bins are rebuilt, so the next stage or call continues
-        on the new list. With ``magnification=False`` the cross-camera
-        magnification limit is not applied to the new pairs (:meth:`forward`'s
-        ``"last"`` point without ``magnified_attach``: their rows only meet the
-        fine stage's resolution, where the magnification no longer limits the
-        match). Returns the counts, plus the pairs in the list (``pairs``),
-        those drawn into rows (``drawn``), their weight (``num_pairs``) and the
-        time.
+        Inside :meth:`forward` it runs after any warm start and after the last
+        coarse/base stage on mapping runs; it can also be called between calls.
+        ``params`` defaults to the current LM state. The viewgraph, the pair
+        weights, the LM rows (drawn with the current or last ``forward``'s
+        ``max_pairs``) and the per-row oriented bins are rebuilt, so the next
+        stage or call continues on the new list. With ``magnification=False``
+        the cross-camera magnification limit is not applied to the new pairs
+        (:meth:`forward`'s post-last point without ``magnified_attach``: their
+        rows only meet the fine stage's resolution, where the magnification no
+        longer limits the match). Returns the counts, plus the pairs in the
+        list (``pairs``), those drawn into rows (``drawn``), their weight
+        (``num_pairs``) and the time.
         """
         params = self.lm_params if params is None else params
-        max_pairs, draw = getattr(self, "_pair_args", (4096, "balanced"))
+        max_pairs = getattr(self, "_max_pairs", 4096)
         t0 = time.perf_counter()
-        info = self._regate_add(params, max_pairs, draw, magnification)
+        info = self._regate_add(params, max_pairs, magnification)
         self._sync()
         info.update(
             pairs=len(self.viewgraph), drawn=self.pairs_drawn,
@@ -4021,7 +3879,7 @@ class EPOLM(EPO):
         )  # fmt: skip
         return info
 
-    def _regate_add(self, params, max_pairs, pair_draw, magnification=True):
+    def _regate_add(self, params, max_pairs, magnification=True):
         """Count the pairs again at the refined cameras and weigh them anew.
 
         The construction counts every pair with the 3DFM's cameras, so an
@@ -4037,8 +3895,7 @@ class EPOLM(EPO):
         cameras, when ``magnification``; with ``magnified_attach`` a pair beyond
         it that counts fully gets matched-scale rows instead), additions in a
         component of fewer than 3 images are dropped, listed pairs leave only
-        at weight 0, and the rows are redrawn with ``max_pairs`` /
-        ``pair_draw``.
+        at weight 0, and the rows are redrawn with ``max_pairs``.
         Inspired by the two-step reliable-first bundle adjustment of Liu et
         al., arXiv 2609.04026 (there per line track; here per pair,
         re-verified by EPO's own pair test). Returns the counts.
@@ -4085,7 +3942,6 @@ class EPOLM(EPO):
                 dropped_mag = [p for p in new_before if p not in new_set]
         attach_eligible = (
             bool(getattr(self, "_magnified_attach", None))
-            and getattr(self, "depth_mode", None) == "pixel"
             and not bool(
                 getattr(self, "fixed_mask", torch.zeros(1, dtype=torch.bool)).any()
             )
@@ -4152,7 +4008,7 @@ class EPOLM(EPO):
         if mag_added:
             info["added_magnified"] = mag_added
         if self._retest_apply(before, new, thin, weights, info) or mag_added:
-            self.set_pairs(max_pairs, pair_draw)
+            self.set_pairs(max_pairs)
             # From the fine stage on the oriented fields keep per-row bins:
             # rebuild them for the new rows (stale bins read out of bounds).
             self._oriented_rebin(params)
@@ -4201,7 +4057,6 @@ class EPOLM(EPO):
                 added += 1
         if need_rebuild and getattr(self, "_attached", False):
             self._build_level_dts()
-            self._on_cache = None
             self._drop_graphs()
             if (
                 getattr(self, "_on", None) is not None
@@ -4308,12 +4163,9 @@ class EPOLM(EPO):
         cams = self.images_cams_ids[:, 1]
         k1 = params.get("k1")
         k2 = params.get("k2")
-        if "a" in params:
-            pad = self.pad_masks.params
-            a = torch.where(pad, params["a"], torch.nan).nanmedian(dim=1).values
-            scale = 1 + a.nan_to_num(0.0)
-        else:  # per-image (a, b): z (1 + a) + b, its scale only
-            scale = 1 + params["ab"][:, 0]
+        pad = self.pad_masks.params
+        a = torch.where(pad, params["a"], torch.nan).nanmedian(dim=1).values
+        scale = 1 + a.nan_to_num(0.0)
         moved = bool((scale != 1).any())
         moved |= k1 is not None and bool((k1 != 0).any())
         moved |= k2 is not None and bool((k2 != 0).any())
@@ -4325,6 +4177,30 @@ class EPOLM(EPO):
             "k2": None if k2 is None else k2[cams].to(scale),
             "depth_scale": scale,
         }
+
+    def _fine_gate_thresholds(self, detector_params=None):
+        """Extra halved Canny thresholds for the fine stage, or ``None``."""
+        if not isinstance(getattr(self, "edge_extractor", None), CannyEdgeDetector):
+            return None
+        if detector_params and (
+            "low_threshold" in detector_params or "high_threshold" in detector_params
+        ):
+            return None
+        if getattr(self, "_fine_thresholds", None) is not None:
+            return self._fine_thresholds
+        gate = getattr(self, "edge_gate", None)
+        info = getattr(self, "edge_gate_info", None)
+        if (
+            gate
+            and info
+            and info["triggered"]
+            and info["steps"] > 0
+            and info["median_after"] < gate["median_below"]
+            and gate.get("fine_step", False)
+        ):
+            p = self.detector_params
+            return (p["low_threshold"] / 2, p["high_threshold"] / 2)
+        return None
 
     def _reextract_fine_edges(self, detector_params):
         """Keep optional fine greyscale only for disk-backed or hybrid CUDA solves."""
@@ -4343,14 +4219,30 @@ class EPOLM(EPO):
             cache = make_fine_grey(
                 self, _FINE_GREY_DEVICE_BUDGET, _FINE_GREY_HOST_BUDGET
             )
+        fine_th = self._fine_gate_thresholds(detector_params)
+        if fine_th is not None:
+            detector_params = {
+                "low_threshold": fine_th[0],
+                "high_threshold": fine_th[1],
+                **detector_params,
+            }
         on_batch = None if cache is None else cache.copy_batch
-        reextract_edges(self, detector_params, on_batch=on_batch)
+        cap = max(1, _FINE_SAMPLES // max(1, len(self._rows["src"])))
+        reextract_edges(self, detector_params, on_batch=on_batch, max_edges=cap)
         self._fine_grey = cache if cache is not None and cache.images else None
+        info = getattr(self, "edge_gate_info", None)
+        if fine_th is not None:
+            if info is None:
+                info = self.edge_gate_info = {}
+            info.update(fine_thresholds=fine_th, fine_median=self._median_edges())
+        elif info:
+            info.pop("fine_thresholds", None)
+            info.pop("fine_median", None)
 
     def _prepare_fine_stage(self, params, detector_params, size):
         """Reload the fine inputs, rebuild all edge tensors and park the inputs."""
         # The oriented fields are rebuilt on the fine edges.
-        self._on, self._on_cache = None, None
+        self._on = None
         self._on_primed, self._on_primed_key = False, None
         self._site = None  # the tangent maps too (_tangent_setup)
         self._ph_ctx = None  # and the photometric profiles built on them
@@ -4394,20 +4286,72 @@ class EPOLM(EPO):
         self._park_inputs()
         return params
 
+    def _fit_fine_depth(self, params, h):
+        """Fit per-image affine ``log(1 + a)`` to transfer depth into the fine stage."""
+        a = params.get("a")
+        if a is None or a.numel() == 0 or h is None or h.shape != a.shape:
+            return None
+        ok = self.pad_masks.params & torch.isfinite(a)
+        h = h.to(ok.device)
+        use = ok & torch.isfinite(h) & (h > 0)
+        enough = (use.sum(dim=1) >= _MIN_AFFINE)[:, None]
+        A, coef = _fit_depth_affine(self, a, ok, use)
+        pred, lo, hi = _affine_bounds(A, coef, use)
+        m2 = torch.where(use, pred * pred, 0.0).sum(1) / use.sum(1).clamp(min=1)
+        w = (m2 / (m2 + _CARRY_SHRINK**2))[:, None]
+        return coef * w, lo * w, hi * w, enough
+
+    def _init_fine_depth(self, params, fit):
+        """Set the fine stage's per-edge depth correction (zeros or affine transfer)."""
+        if "a" not in params:
+            return params
+        a = torch.zeros_like(self.sampled_depth.depth)
+        if fit is not None and a.numel() > 0:
+            coef, lo, hi, enough = fit
+            A = _depth_basis(self.edges_padded.params, self.images_hw.params)
+            pred = (A @ coef[..., None])[..., 0].clamp(min=lo, max=hi)
+            val = torch.expm1(pred).clamp(min=-0.9).to(a.dtype)
+            a = torch.where(self.pad_masks.params & enough, val, a)
+        # Stored at once, so that a later call never meets the old edge count.
+        self.lm_params["a"] = a
+        return {**params, "a": a}  # params may be lm_params
+
+    def _transfer_swapped_depth(self, params):
+        """Carry the feature stage's per-image scale and tilt onto swapped edges."""
+        sw, self._feature_swapped = self._feature_swapped, None
+        pre = getattr(self, "_pre_feature", None)
+        if sw is None or pre is None or "a" not in params or "a" not in pre:
+            return params
+        if not bool(sw.any()):
+            return params
+        a_end, a_pre = params["a"], pre["a"].to(params["a"].device)
+        ok = self.pad_masks.params.bool() & a_end.isfinite() & a_pre.isfinite()
+        sw = sw.to(ok.device)
+        use = ok & ~sw
+        enough = (use.sum(dim=1) >= _MIN_AFFINE)[:, None]
+        p1 = (1.0 + a_pre.double()).clamp(min=0.1)
+        rel = (1.0 + a_end.double()).clamp(min=0.1) / p1 - 1.0
+        A, coef = _fit_depth_affine(self, rel, ok, use)
+        pred, lo, hi = _affine_bounds(A, coef, use)
+        upd = (p1 * torch.exp(pred.clamp(min=lo, max=hi)) - 1.0).clamp(min=-0.9)
+        return {
+            **params,
+            "a": torch.where(ok & sw & enough, upd.to(a_end.dtype), a_end),
+        }
+
     def _fine_stage(
-        self, params, detector_params, step, iters, auc, opts, last, size=None
+        self, params, detector_params, step, iters, auc, opts, last, size=None, h=None
     ):
-        """Run the last stage on the rebuilt fine edges and reset edge depth.
+        """Run the last stage on the rebuilt fine edges and reset or transfer depth.
 
         Returns ``(params, step, untimed)``. Untimed work includes AUC tracking,
         re-extraction (booked as loading) and the new edge count's warm-up.
         """
         self._sync()
         t0 = time.perf_counter()
+        fit = self._fit_fine_depth(params, h)
         params = self._prepare_fine_stage(params, detector_params, size)
-        # Stored at once, so that a later call never meets the old edge count.
-        self.lm_params["a"] = torch.zeros_like(self.sampled_depth.depth)
-        params = {**params, "a": self.lm_params["a"]}  # params may be lm_params
+        params = self._init_fine_depth(params, fit)
         self._sync()
         t_extract = time.perf_counter() - t0
         self.timings["fine_edges"] = t_extract
@@ -4432,7 +4376,56 @@ class EPOLM(EPO):
         info["fine_time"] = time.perf_counter() - t1 - auc_time
         return params, step, auc_time + t1 - t0
 
+    def _take_feature_images(self, cfg):
+        """Free edge-stage buffers and fetch decoded feature images."""
+        # The anneal's oriented fields, tangent maps and photometric buffers
+        # are not read again (forward clears them after the last stage
+        # anyway): free them first.
+        self._on, self._site = None, None
+        self._ph, self._pw, self._ph_ctx = None, None, None
+        self._drop_graphs()
+        torch.cuda.empty_cache()
+        # The images at the maps' resolution: decoded on a CPU thread during
+        # the anneal stages (forward), or here.
+        pre = getattr(self, "_fprefetch", None)
+        imgs = None if pre is None else pre.result()
+        self._fprefetch = None
+        if imgs is None:
+            imgs = _feature_images(self, self._feature_max_edge(cfg))
+        return imgs
+
     def _feature_stage(self, params, cfg, clamp, stage, step, iters, auc, opts):
+        """Run optional coarse view-redrawn levels, then the full feature stage.
+
+        Returns ``(params, step, auc_time)``.
+        """
+        levels = _parse_feature_levels(cfg.get("levels", ()))
+        if not levels:
+            return self._feature_stage_single(
+                params, cfg, clamp, stage, step, iters, auc, opts
+            )
+        self._sync()
+        t0, step0, auc_time = time.perf_counter(), step, 0.0
+        pyram = _feature_pyramid(self._take_feature_images(cfg), levels, self.device)
+        coarse_cfg = dict(cfg, levels=(), scale_q=0.5, coarse_pass0=None)
+        try:
+            for f in (*levels, 1.0):
+                lvl = (pyram.pop(f), f < 1.0)
+                c_use = coarse_cfg if f < 1.0 else cfg
+                params, step, at = self._feature_stage_single(
+                    params, c_use, clamp, stage, step, iters, auc, opts, lvl
+                )
+                auc_time += at
+        finally:
+            self._drop_graphs()
+        self._sync()
+        self.last_stage_info["feature_iterations"] = step - step0
+        self.last_stage_info["feature_time"] = time.perf_counter() - t0 - auc_time
+        return params, step, auc_time
+
+    def _feature_stage_single(
+        self, params, cfg, clamp, stage, step, iters, auc, opts, lvl=None
+    ):
         """One more stage, measured by dense features on the current edges.
 
         Pixel-Perfect SfM's featuremetric bundle adjustment (Lindenberger et
@@ -4448,24 +4441,20 @@ class EPOLM(EPO):
         on the row kernels where the edge stages use them (the term is fused
         into them: ``triton_dev.lm_helpers.system.common._sample_feat``) and
         on the torch row chain otherwise. Feature extraction is timed as
-        optimisation. Returns ``(params, step, auc_time)``.
+        optimisation.
+
+        When ``lvl`` is given as ``(images, redraw)``, the stage uses those
+        ``images`` instead of fetching from disk, and ``redraw`` redraws each
+        edge's reference per target view
+        (:func:`lm_helpers.view_references.redrawn_references`) and keeps the
+        solver's landmark buffers for the next level.
+        Returns ``(params, step, auc_time)``.
         """
         self._sync()
         t0 = time.perf_counter()
-        # The anneal's oriented fields, tangent maps and photometric buffers
-        # are not read again (forward clears them after the last stage
-        # anyway): free them first.
-        self._on, self._site = None, None
-        self._ph, self._pw, self._ph_ctx = None, None, None
-        self._drop_graphs()
-        torch.cuda.empty_cache()
-        # The images at the maps' resolution: decoded on a CPU thread during
-        # the anneal stages (forward), or here.
-        pre = getattr(self, "_fprefetch", None)
-        imgs = None if pre is None else pre.result()
-        self._fprefetch = None
-        if imgs is None:
-            imgs = _feature_images(self, self._feature_max_edge(cfg))
+        imgs, redraw = (None, False) if lvl is None else lvl
+        if lvl is None:
+            imgs = self._take_feature_images(cfg)
         qs = _normalize_scale_q(cfg["scale_q"])
         raw_coarse = cfg.get("coarse_pass0", None)
         if raw_coarse in (None, False):
@@ -4587,19 +4576,23 @@ class EPOLM(EPO):
                 )
                 for pos, s_id in enumerate(valid_slots):
                     full_slot_map[n_base + s_id] = n_base + pos
+            projection = (U_cast, proj_bias) if redraw else None
             del pooled_imgs, U_cast, proj_bias
         else:
-            full_maps, hw = dense_feature_maps(
+            df_out = dense_feature_maps(
                 imgs,
                 channels=int(cfg["channels"]),
                 device=self.device,
                 pca_center=pca_center,
                 pca_whiten=pca_whiten,
+                return_projection=redraw,
             )
-        del imgs
+            full_maps, hw, projection = df_out if redraw else (*df_out, None)
+        if not redraw:
+            del imgs
         hw_w = self.images_hw.params.to(full_maps.device).double()
         scale = (hw[:, [1, 0]].double() / hw_w[:, [1, 0]]).to(self.dtype)
-        saved = (self.lm_backend, self.lm_compiled, rows["groups"])
+        saved_groups = rows["groups"]
         prev_hold_intr = getattr(self, "_hold_intr", False)
         prior = (getattr(self, "_prior_on", False), self._prior_ref, self._prior_sigma)
         # Pose and depth together: a pose-only phase slides along the flat
@@ -4633,6 +4626,11 @@ class EPOLM(EPO):
             )  # fmt: skip
             full_scale, full_src = scale, normalized(ref)
             del ref
+            if redraw:
+                full_src = redrawn_references(
+                    self, params, full_src, imgs, full_scale, projection
+                )
+                del imgs, projection
             levels = [1.0] * len(qs)
             if coarse_scale is not None and len(qs) >= 2:
                 hw_l = hw.to(device=full_maps.device, dtype=torch.int64)
@@ -4673,8 +4671,10 @@ class EPOLM(EPO):
             }
             if full_slot_map is not None:
                 self._fstage["slot_map"] = full_slot_map
+            if redraw:
+                # Per-row (M, P, C) redrawn references instead of per-image (N, P, C).
+                self._fstage["row_src"] = True
             if not self._triton_rows():
-                self.lm_backend, self.lm_compiled = "torch", False
                 # The landmark groups at chunk_rows too: a 512-row group's feature
                 # Jacobians alone take ~3 GB on the torch chain.
                 rows["groups"] = landmark_groups(
@@ -4750,12 +4750,14 @@ class EPOLM(EPO):
                         self._fstage["maps"] = coarse_maps
                         self._fstage["scale"] = sc_c
                         self._fstage["src"] = normalized(ref_c)
+                        self._fstage["row_src"] = False
                         self._fstage.pop("slot_map", None)
                         del ref_c
                     else:
                         self._fstage["maps"] = full_maps
                         self._fstage["scale"] = full_scale
                         self._fstage["src"] = full_src
+                        self._fstage["row_src"] = redraw
                         if full_slot_map is not None:
                             self._fstage["slot_map"] = full_slot_map
                         coarse_maps = None
@@ -4817,9 +4819,12 @@ class EPOLM(EPO):
                 auc_time += at
         finally:
             try:
+                self._feature_swapped = (
+                    None if corner_restore is None else corner_restore["swapped"]
+                )
                 params = restore_feature_corners(self, params, corner_restore)
             finally:
-                self.lm_backend, self.lm_compiled, rows["groups"] = saved
+                rows["groups"] = saved_groups
                 self._hold_intr = prev_hold_intr
                 self._prior_on, self._prior_ref, self._prior_sigma = prior
                 fs = getattr(self, "_fstage", None)
@@ -4829,7 +4834,7 @@ class EPOLM(EPO):
                 self._fstage = None
                 coarse_maps = None
                 full_maps = None
-                self._drop_graphs()  # captured over the maps' addresses
+                self._drop_graphs(keep_land=redraw)  # captured over the maps' addresses
         self._sync()
         info = self.last_stage_info
         info["feature_extract_time"] = t_feat
@@ -4917,16 +4922,9 @@ class EPOLM(EPO):
                 self._fstage["record"] = []
                 if need_full:
                     self._fstage["record_full"] = []
-                compiled, self.lm_compiled = (
-                    self.lm_compiled,
-                    False,
-                )  # one pass: no compile
-                try:
-                    self._evaluate(
-                        params, False, clamp, o["huber_delta"], int(cfg["chunk_rows"])
-                    )
-                finally:
-                    self.lm_compiled = compiled
+                self._evaluate(
+                    params, False, clamp, o["huber_delta"], int(cfg["chunk_rows"])
+                )
                 n = torch.cat(self._fstage.pop("record")).float()
                 full = self._fstage.pop("record_full", None)
             set_rule = (
@@ -5115,46 +5113,31 @@ class EPOLM(EPO):
         return self.timings["total_optimization"]
 
     def _drop_warm_start_graphs(self):
-        """Release the Adam graphs before LM starts, outside CUDA capture."""
-        if self._geometry_graph is not None or self.poses._graphed_mlp is not None:
-            self._geometry_graph = self.poses._graphed_mlp = None
-            # PyTorch's generated autograd class holds the graph pool and
-            # captured tensors in a cycle, even after both callables are gone.
-            # A single GPU-dispatch thread orders this collection after capture.
-            gc.collect()
+        """Release the Adam graphs before LM starts, without ``gc.collect()``."""
+        release_captured_graph(getattr(self, "_geometry_graph", None))
+        release_captured_graph(getattr(self.poses, "_graphed_mlp", None))
+        self._geometry_graph = self.poses._graphed_mlp = None
 
     def _warm_up(self, params, clamp_max, huber_delta, chunk_rows):
-        """Compile / load the row kernels once, outside the timed loop.
+        """Load the row kernels once, outside the timed loop.
 
-        ``torch.compile`` builds its graphs per call signature, so the torch
-        backend warms them on every call; the Triton kernels only need
-        loading once per object. The time goes to ``timings["lm_compile"]``.
+        The Triton kernels only need priming once per specialization. The time
+        goes to ``timings["lm_compile"]``.
         """
         self._sync()
         t0 = time.perf_counter()
-        pkey = self._triton_prime_key(params)
+        vis_on = (
+            getattr(self, "_vis", None) is not None
+            and getattr(self, "_fstage", None) is None
+        )
+        pkey = self._triton_prime_key(params, vis_pw=vis_on)
         kw = {
             "clamp_max": clamp_max,
             "huber_delta": huber_delta,
             "chunk_rows": chunk_rows,
         }
-        if (self.lm_backend == "torch" and self.lm_compiled) or (
-            not self._lm_warm and (pkey is None or pkey not in _TRITON_PRIMED)
-        ):
-            self._evaluate(params, True, landmarks=self._depth_free, **kw)
-            self._evaluate(params, False, **kw)
-            if self.depth_mode == "pixel" and self._depth_free:
-                self._evaluate(params, True, landmarks=False, **kw)  # pose phase
-                if self._triton_rows():
-                    self._evaluate(params, True, landmarks=True, depth_only=True, **kw)
-                    if (
-                        getattr(self, "_cam_scale", False)
-                        and getattr(self, "_fstage", None) is None
-                        and getattr(self, "_img_lens", None) is not None
-                    ):
-                        self._evaluate(
-                            params, True, landmarks=False, scale_only=True, **kw
-                        )
+        if not self._lm_warm and (pkey is None or pkey not in _TRITON_PRIMED):
+            self._prime_kernels(params, kw, vis_on, depth_only=True)
             if pkey is not None:
                 _TRITON_PRIMED.add(pkey)
         self._lm_warm = True
@@ -5183,401 +5166,56 @@ class EPOLM(EPO):
     @_join_prefetch_on_exit
     def forward(
         self,
-        max_num_iterations=100,
-        lambda_init=1e-1,
-        lambda_min=1e-7,
-        lambda_max=1e5,
-        rtol=1e-4,
-        clamp_max=(25.0, 10.0, 3.0),
-        huber_delta=0.5,
-        schedule="depth_last",
-        depth="pixel",
-        fix_first_pose=True,
-        chunk_rows=512,
-        max_pairs=4096,
-        pair_draw="balanced",
+        config: SolverConfig | Mapping[str, Any] | str | os.PathLike | None = None,
+        *,
+        feature_stage=None,
         fixed_images=None,
         fixed_poses=False,
         dropped_images=None,
         query_depth=True,
-        compiled=True,
-        lm_backend="triton",
-        line_search=True,
-        lambda_update=True,
-        distortion=True,
-        principal_point=True,
-        prior_sigma_px=None,
-        principal_point_sigma=30.0,
-        scaled_floor=False,
-        multi_start=True,
-        camera_depth_scale=True,
-        fine_edges=FINE_EDGES,
-        mutual_check=True,
-        fine_replaces_last=False,
-        fine_size=FINE_SIZE,
-        anneal=2,
-        restart_last=30,
-        photometric=True,
-        release=False,
-        depth_field="affine",
-        max_coarse_iterations=45,
-        max_total_iterations=150,
-        warm_start=True,
-        oriented=ORIENTED,
-        tangent=TANGENT,
-        feature_stage=None,
-        top_up_at=TOP_UP_AT,
-        intrinsics_from=1,
-        split_depth_step=True,
         gt_path=None,
         opt="optimized_reconstruction/_current_test_lm",
         auc_every=5,
-        **_unused,
     ):
         """Run Levenberg-Marquardt until the relative cost decrease stalls.
 
-        One LM stage per ``clamp_max`` value, from wide to tight: the wide
-        stage finds the basin on weak initialisations, the tight one the
-        precision. Each stage runs the phase ``schedule``; within a phase,
-        each iteration solves the damped normal equations, line-searches the
-        step and adapts the damping.
+        One LM stage per ``config.clamp_max`` value, from wide to tight: the
+        wide stage finds the basin on weak initialisations, the tight one the
+        precision. Each stage runs ``config.schedule``; within a phase, each
+        iteration solves the damped normal equations, line-searches the step
+        and adapts the damping. With ``schedule="depth_last"`` and more than 4
+        free cameras, the first coarse stage automatically restricts pose steps
+        to a smooth affine field of the camera centres
+        (:mod:`lm_helpers.smooth`). With multiple lenses and free depth on
+        mapping runs, frozen-depth phases also move one depth scale per lens.
 
         Args:
-            max_num_iterations: Cap on LM iterations (accepted + rejected)
-                per clamp stage; only weak initialisations reach it.
-            lambda_init: Initial Marquardt damping (scaled by ``diag(H)``);
-                ``/10`` on accepted steps, ``x10`` on rejected ones.
-            lambda_min: Lower bound of the damping.
-            lambda_max: Damping above which a phase is declared stuck.
-            rtol: A phase ends after two consecutive accepted steps whose
-                relative cost decrease is below ``rtol`` (or lambda_max hit).
-            clamp_max: Residual clamp in px; one LM stage per value, each
-                restarting the damping and the phase schedule. Without the
-                25 px stage weak initialisations stall (one scene: 77 -> 43
-                AUC@5); the defaults beat the old (25, 10) / 1 /
-                ``"pose_then_depth"`` by 3.7 AUC@5 over 75 scenes.
-            huber_delta: Huber threshold of the DT loss (px).
-            schedule: ``"joint"`` optimizes everything from the start;
-                ``"pose_then_depth"`` freezes the depth in a first phase,
-                like EPO's two phases; ``"pose"`` stops after that phase
-                (cameras only, the depth stays as it is); ``"depth_last"``
-                runs ``"pose"`` in every clamp stage but the last, which
-                runs ``"pose_then_depth"``. Why: under a wide clamp the
-                free per-edge depth lets edges slide onto wrong neighbours
-                and the solver finds a lower cost away from the true poses.
-            depth: ``"pixel"`` (one scale per edge, eliminated by Schur
-                complement) or ``"image"`` (one ``(a, b)`` per image, 5-13
-                AUC@5 worse on weak initialisations).
-            fix_first_pose: Gauge-fix camera 0 (the scale gauge is left to
-                the damping).
-            chunk_rows: Rows per Jacobian chunk (memory knob).
-            max_pairs: Size of the fixed, seeded subset of viewgraph pairs.
-                LM compares the costs of two states, so, unlike Adam, it
-                cannot redraw pairs every step. ``None`` or ``-1`` keeps
-                every pair. 4096: 8192 ran a 150-image scene out of a 24 GB
-                card; past the cap the balanced draw drops the
-                best-connected images' pairs, the lower-weight first.
-            pair_draw: How that subset is drawn: ``"random"``, or
-                ``"balanced"``, dropping the pairs of the best-connected
-                images first (see :meth:`set_pairs`).
+            config: Stage and pipeline configuration as a :class:`SolverConfig`,
+                a mapping passed to :meth:`SolverConfig.from_dict`, a path to a
+                TOML file passed to :meth:`SolverConfig.from_toml`, or ``None``
+                for ``SolverConfig()`` defaults.
+            feature_stage: ``None`` (default), ``True`` (:data:`FEATURE_STAGE`)
+                or a dict over it: one optional featuremetric bundle-adjustment
+                stage after the anneal stages (:meth:`_feature_stage`).
             fixed_images: Images to hold fixed (names, indices or a bool
                 mask); the rest are optimized. ``None`` optimizes everything.
                 See :meth:`set_fixed_images`.
-            fixed_poses: Hold every camera pose fixed and move the depth only
-                (with ``f`` / ``cx`` / ``cy`` ``optim=False``, the cameras do
-                not move at all): for inputs whose poses are known, e.g. GT
-                or a calibrated rig, and whose 3DFM depth must be fitted to
-                them. Needs ``schedule="joint"``; skips the warm start.
+            fixed_poses: Hold every camera pose fixed and move the depth only.
+                Needs ``config.schedule == "joint"``; skips the warm start.
             dropped_images: Images held out of the viewgraph entirely (and
                 frozen), as if they were not part of the scene.
             query_depth: ``False`` optimizes the free images from map edges
                 only, never reading their depth (a query with a pose and an
                 RGB image). Their depth then has nothing to solve, so the
                 run is pose-only.
-            compiled: ``torch.compile`` the torch per-row chain (only used
-                by ``lm_backend="torch"``, and only where the kernels can
-                run: see below).
-            lm_backend: ``"triton"`` (default: the fused kernels where they
-                run, i.e. per-pixel depth on an NVIDIA GPU, and the same
-                recipe in plain torch elsewhere) or ``"torch"`` (the
-                plain-torch reference everywhere). See :func:`lm_system` and
-                :mod:`triton_dev.dispatch`.
-            line_search: Scale each LM step by a geometric line search (see
-                ``_line_search``); ``False`` takes the plain unit step.
-            lambda_update: ``False`` keeps the damping fixed at
-                ``lambda_init`` (a rejected step then ends the phase).
-            distortion: Let the radial terms ``k1`` / ``k2`` move (those with
-                ``optim``, see :class:`EPOLM`); ``False`` holds both at their
-                current values for this call. Why:
-                ScanNet++ / TerraSky3D images are distorted, and a pinhole
-                model pushes the error into the focal and the poses (+11.0
-                AUC@5 on ScanNet++, neutral on the undistorted mip / ETH3D).
-            principal_point: Let ``cx`` / ``cy`` move (those with ``optim``);
-                ``False`` holds them for this call (polish_map / localize).
-            prior_sigma_px: Camera prior toward the poses ``forward`` starts
-                from, in px of image motion (see :mod:`lm_helpers.prior`),
-                applied in every clamp stage but the last; ``None`` disables
-                it. It assumes the initialisation is within about ``sigma``
-                px: 14 px gains 1.3 AUC@5 on VGGT-Omega (ETH3D meadow 14 ->
-                64) but loses 2-3 on VGGT / Pi3X, whose weak initialisations
-                must move further (mip flowers 82 -> 50).
-            principal_point_sigma: Quadratic prior pulling ``cx`` / ``cy``
-                (those that move) toward where this call starts them, in px:
-                a shift of ``sigma`` px (of a camera every image uses) adds
-                0.5 to the cost, a mean over pairs (see
-                :func:`lm_helpers.prior.principal_point_prior`). ``None``
-                disables it. Why: the edges barely constrain the principal
-                point, so a free one drifts wherever they say nothing (mip
-                kitchen 1.4 px, -9.5 AUC@1). On VGGT-Omega with ``cx`` /
-                ``cy`` learned, 30 keeps mip at its fixed-centre AUC and
-                ETH3D at +8.3 / +2.7 AUC@1 / @5 (no prior: mip -2.6 / -0.5;
-                50 ties 30; 10 pins the point, 100 lets it drift).
-            scaled_floor: Damping floor of ``cx`` / ``cy`` in the unit of an
-                angle (:meth:`_set_floor_scale`). ``False``: the common floor,
-                which all but freezes them whatever ``principal_point_sigma``.
-            multi_start: Run the coarse stages (all clamp stages but the last,
-                ``schedule="depth_last"`` only) from two starts -- per-camera,
-                and with the first stage's pose step restricted to smooth
-                fields of the camera centres (:mod:`lm_helpers.smooth`) --
-                and start the last stage from the one with the lower cost at
-                the last clamp, on one common edge set (the union of the edges
-                the hard mutual check keeps across starts) and the field the
-                last stage uses (:meth:`_select_start`). Why: the per-camera solve can
-                settle in a local minimum that leaves the feed-forward poses' smooth
-                error in place, while the smooth start fails where single
-                cameras must move. The cost picks the better start in most
-                scenes where they differ: +1.5 / +0.8 / +1.1 AUC@5 on
-                VGGT-Omega / VGGT / Pi3X over 63 scenes (ETH3D relief_2
-                61 -> 84), measured without the warm start; after it, the
-                smooth start alone loses VGGT mip flowers 84 -> 68.
-                ``completed_iterations``, ``lm_log`` and
-                ``loss_list`` include the discarded start.
-            camera_depth_scale: In every frozen-depth solve (the coarse stages
-                and the last stage's pose phase), also move one depth scale per
-                lens (:meth:`_scale_direction`, lenses from
-                :meth:`_lens_groups`); it carries over into the per-edge depth
-                of the last stage. Only with several lenses, per-pixel depth
-                and no fixed images (``False`` disables it).
-            fine_edges: Canny parameters, over the construction's (e.g.
-                ``{"sigma": 1.33, "kernel_size": 7}``; EPO's default is
-                sigma 2, kernel 9), of a finer edge set the last stage then
-                runs once more on (same clamp and ``huber_delta``; benchmarked
-                at 3 / 0.5), for up to ``min(max_num_iterations,
-                max_total_iterations)`` iterations of its own. The edges,
-                distance fields and sampled depth are re-extracted in place
-                and kept after the call (:mod:`lm_helpers.edges`); the
-                cameras carry over, the per-edge depth correction (and with
-                it the per-lens scale of ``camera_depth_scale``) restarts at
-                0. Default :data:`FINE_EDGES`; ``None`` disables it; Canny,
-                per-pixel depth and no fixed images only (it resets every
-                image). The re-extraction counts
-                as loading (``timings["fine_edges"]``), the stage as
-                optimisation; ``completed_iterations``, ``lm_log`` and
-                ``loss_list`` include it, and ``last_stage_info`` holds its
-                own iterations and time. Why: the coarse edges find the
-                basin, the finer ones localise better: +5.5 / +3.8 / +0.5 /
-                +3.8 AUC@1 (+2.0 / +1.0 / +0.2 / +1.1 AUC@5) on ETH3D /
-                TerraSky3D / mip / ScanNet++, VGGT-Omega.
-            mutual_check: At the start of the last stage (and of the
-                ``fine_edges`` stage, on its own edges), drop for good every
-                edge whose nearest target edge does not map back to it in at
-                least half of its valid rows (:mod:`lm_helpers.mutual`):
-                ``True`` (default), or a dict of its ``tau0`` (px, default
-                1.0) / ``kpar`` (0.05) / ``soft`` (default ``True``: the soft check of
-                :func:`lm_helpers.mutual.mutual_weights`, which weights each
-                edge's cost by a smooth function of its votes and drops only
-                the edges of weight 0; ``False``: the hard check, which drops
-                every failing edge. Soft vs hard on 148 scenes, first
-                threshold: ETH3D +0.18, ScanNet++ +0.10, TT +0.12, DTU -0.07,
-                Mip -0.08; ETH3D lounge 42-84 -> 77-82 AUC@1 over re-framings);
-                ``None`` disables it; per-pixel depth only.
-                The fine stage's check runs before that stage relearns
-                ``camera_depth_scale``'s per-lens scale (as benchmarked).
-                Each call checks again; the dropped fractions go to
-                ``last_stage_info`` (``mutual_drop_frac``,
-                ``fine_mutual_drop_frac``). Why: such an edge's residual
-                pulls toward another edge. Alone it is mixed (TerraSky3D
-                +3.6 AUC@1, ScanNet++ -0.6); on top of ``fine_edges``
-                +1.6 / +1.7 / +0.8 / -0.2 AUC@1 on the four datasets above.
-            fine_replaces_last: With ``fine_edges``, skip the last stage on
-                the construction's edges: the coarse stages hand over
-                directly to the ``fine_edges`` stage.
-            fine_size: With ``fine_edges``, the working resolution
-                (``images_size``, px) of that stage and the ``anneal`` stages
-                after it: :data:`FINE_SIZE` (1024) by default, ``None`` keeps
-                the construction's. The images and depth maps are reloaded
-                at that size and the cameras carried over
-                (:func:`lm_helpers.edges.reload_inputs`); the clamp,
-                ``huber_delta`` and the mutual check's ``tau0`` of those
-                stages scale with ``fine_size / images_size``. The principal
-                point prior's ``sigma`` stays as given: the data cost grows
-                with the square of that ratio, and so does the prior's.
-                Inputs built in memory (:meth:`from_ff`) have nothing to
-                reload: the stage then keeps the construction's size, with a
-                warning. Why: the finer edges localise better at the finer
-                resolution: +1.8 / +1.2 / +0.5 / +0.2 AUC@5 on ETH3D /
-                TerraSky3D / ScanNet++ / mip (VGGT-Omega, with
-                ``magnified_attach``), for 1.03x the time.
-            anneal: After the last stage (the ``fine_edges`` one when set),
-                this many more stages on the same edges, the k-th with the last clamp and
-                ``huber_delta`` halved k times (3 / 0.5 -> 1.5 / 0.25 ->
-                0.75 / 0.125 px with 2), each with its own
-                ``min(max_num_iterations, max_total_iterations)`` budget and
-                the last stage's phase schedule. Why: graduated
-                non-convexity; the wide kernel finds the basin, the narrow
-                one stops the remaining far-from-edge residuals pulling the
-                poses (default 2; 0 disables it): 2 gains +1.8 / +0.7 / +0.4 AUC@1 / @3 / @5 on
-                VGGT-Omega (ETH3D +2.3, 23 / 25 scenes), +2.3 / +1.0 / +0.6
-                on VGGT and +2.0 / +0.9 / +0.5 on Pi3X (held out), for
-                1.3-1.4x the LM time.
-            photometric: ``True`` (or a dict over
-                :data:`lm_helpers.photo.PHOTOMETRIC`) refines every site of the
-                point-to-tangent residual photometrically at the start of each
-                stage with sites (anneal, depth re-fit, restart): the NCC of
-                the source edge's grey profile along the normal moves the site
-                by a fixed shift for the stage (:mod:`lm_helpers.photo`).
-                Default ``True``: the search is +-0.75 px and lanes with a
-                site but no usable match count at half weight
-                (``weight="half"``). ``None`` or ``False`` disables it.
-            restart_last: When > 0, the last stage (the last ``anneal`` one,
-                after its depth re-fit) runs once more from its own end, at
-                its clamp and Huber threshold, for at most this many
-                iterations: the phase schedule (pose, then pose + depth),
-                the damping and the line-search scale start afresh. Why: a
-                stage stops after two small accepted steps, which a flat
-                valley gives long before its minimum. Default ``30``; ``0``
-                disables it.
-            depth_field: ``"affine"`` (default) replaces, once after the
-                first ``anneal`` stage, each image's per-edge depth
-                correction by its affine fit (:meth:`_project_depth_field`;
-                no effect without an anneal stage) and, after the last anneal
-                stage, re-fits the per-edge depth with the cameras frozen at
-                4x that stage's clamp (:meth:`_refit_depth`); ``None`` keeps
-                the per-edge values. Per-pixel depth only.
-            release: Before the first ``anneal`` stage (no effect without
-                one; per-pixel depth only), give back every edge the last
-                ``mutual_check`` dropped and replace each image's per-edge
-                depth correction by its median over the image's kept edges
-                (:meth:`_release`). Why: both were decided at an earlier,
-                worse state. The check deletes most edges of a misplaced
-                image, and the per-edge depth, fitted jointly with the poses,
-                absorbs their remaining error and holds them there; the
-                median keeps the image's (and lens's) depth scale. On
-                VGGT-Omega, 63 scenes: AUC@5 / @1 ETH3D +1.11 / +3.07 (21 up,
-                3 down), TerraSky3D -0.03 / -0.34, ScanNet++ +0.31 / +1.17,
-                mip +0.10 / +0.44, for 1.10x the LM iterations. Resetting
-                to 0 instead loses TerraSky3D -0.84 and mip -0.12,
-                consistent with it discarding the per-image / per-lens
-                scale the earlier stages learned.
-            max_coarse_iterations: Cap on the iterations of one start's
-                coarse stages (``None``: no cap), so that the last stage keeps
-                its share of ``max_total_iterations``.
-            max_total_iterations: Cap on the iterations of all stages and
-                starts together (``None``: only the caps above); the
-                ``fine_edges`` and ``anneal`` stages have their own budgets
-                on top. 45 / 150
-                against 30 / 100: +0.6 / +0.6 AUC@5 on VGGT / Pi3X, whose
-                weak initialisations need the iterations (mip flowers).
-            warm_start: Start from :meth:`_gd_warm_start` (the constructor's
-                ``warm_start_steps``) on the first call without fixed
-                images. ``timings["total_optimization"]`` includes it
-                (``timings["warm_start"]``); ``completed_iterations``,
-                ``lm_log`` and ``loss_list`` count only LM.
-            oriented: Oriented nearest-neighbour fields in the clamp
-                ``clamp_max[-1]`` stages (the last stage, the ``fine_edges``
-                stage and the anneal): a dict ``{"bins": K, "polarity":
-                bool, "tol": float, "from": "last" | "fine"}``, see
-                :mod:`lm_helpers.oriented` (Canny-VO, Zhou, Li, Kneip, IEEE
-                T-RO 2019, Sec. V). ``K`` fields per target image, one per
-                gradient-orientation bin over 2 pi (``polarity`` True) or pi,
-                each seeded with the edges within ``tol`` half-bin widths of
-                its centre (default 2); every source edge is measured against
-                the field of its transported normal, recomputed at each of
-                those stages' start, and the mutual check steps along the
-                same field. ``"from": "fine"`` leaves the last stage on the
-                construction's edges isotropic. Default :data:`ORIENTED` (8
-                bins, polarity, tol 2); ``None`` keeps the isotropic field
-                everywhere; Canny and per-pixel depth only. Why: an edge is
-                measured against the nearest target edge of its own
-                orientation, not against a crossing one: on top of
-                ``fine_size``, +1.7 / +0.8 / +0.4 / +0.6 AUC@5 on ETH3D /
-                TerraSky3D / ScanNet++ / mip (VGGT-Omega), for 1.17x the time.
-            tangent: Sub-pixel point-to-tangent residual in the precise
-                stages: a dict ``{"stages": "last" | "fine" | "anneal",
-                "subpixel": bool, "source": bool}``, see
-                :mod:`lm_helpers.tangent` (Canny-VO, Zhou, Li, Kneip, IEEE
-                T-RO 2019, eq. 6; PL-ICP, Censi, ICRA 2008; Devernay, INRIA
-                RR-2724, 1995). From the ``"stages"`` stage on (``"last"``:
-                the ``clamp_max[-1]`` stage, ``"fine"``: the ``fine_edges``
-                stage, ``"anneal"``: the anneal stages only) a projected
-                edge within the clamp is measured by its signed distance to
-                the tangent line of its nearest target edge at that edge's
-                sub-pixel position (``"subpixel"``, default True: Devernay's
-                parabola of the gradient norm; False: the integer pixel),
-                the nearest edge being read off the distance field's own
-                gradient. ``"source"`` (default False) also moves every
-                source edge to its own sub-pixel position before it is
-                lifted. Default ``TANGENT`` (the anneal stages, with source
-                edges); ``None`` keeps the distance-field residual.
-                Why: the field residual is quantised at the pixel grid and
-                corrugated below one pixel; the tangent residual is signed
-                and sub-pixel, which is where the AUC@1 is decided. Triton
-                backend, Canny and per-pixel depth only.
-            top_up_at: Where the pairs are counted again and weighed anew
-                (:meth:`retest_pairs`): names among ``"warm"`` (at the top of
-                the solve, after any warm start) and ``"last"`` (after the
-                ``clamp_max[-1]`` stage, before the fine stage; without
-                ``magnified_attach`` the cross-camera magnification limit does
-                not apply there).
-                Default :data:`TOP_UP_AT` (both); ``None`` or ``()`` disables
-                it. An unknown name raises ``ValueError``. Mapping runs only
-                (no ``fixed_images`` / ``dropped_images``).
-            intrinsics_from: The first clamp stage whose camera steps move
-                the intrinsics; the coarse stages before it move the poses
-                only (the warm start and the last stages are not affected).
-                Default 1: the 25 px stage, whose wide clamp still counts
-                edges matched to the wrong edge, would push that misfit into
-                the focal (DTU scan30: +14 %, then a wrong basin); poses
-                first, intrinsics once the residuals are within 10 px.
-                Reliable-first order inspired by the two-stage refinement of
-                Liu et al., "Stable and Scalable Bundle Adjustment of Holistic
-                3D Structures" (arXiv 2609.04026). 0 frees them everywhere.
-                Seed 42 vs 0: DTU-C +0.46/+0.51/+0.51 AUC@1/3/5 (scan30 35 ->
-                72 @1), TerraSky +0.15/+0.38/+0.30 AUC@3/5/10, the other four
-                datasets within 0.16.
-            feature_stage: ``None`` (default), ``True`` (the
-                :data:`FEATURE_STAGE` settings) or a dict over it: one more
-                stage after the anneals in which dense features measure the
-                edges
-                (:meth:`_feature_stage`; Pixel-Perfect SfM's featuremetric
-                bundle adjustment). Keys ``max_edge`` (map resolution, px),
-                ``channels`` (:func:`lm_helpers.dense_features.
-                dense_feature_maps`), ``scale_q`` (one pass per quantile, the
-                Tukey cutoff of each that quantile of the residual norms at
-                its start; a float = one pass),
-                ``chunk_rows``, ``map_gb`` (the maps' memory budget, which
-                lowers ``max_edge`` on large scenes), ``s_max`` (the line
-                search may lengthen the Gauss-Newton step up to this
-                factor; 1 = unit steps), ``max_iters`` (at most this many
-                iterations; ``None``: until convergence), ``keep`` (each pair
-                projects only its edges valid at the stage's start with a
-                residual in that best fraction, a list built once; ``None``:
-                every edge), ``intrinsics`` (``False`` holds the
-                calibration in the stage) and ``limit`` (``None`` or
-                ``{"q", "below", "sigma_px"}``: when that quantile of the
-                feature residual norms at the stage's start is under
-                ``below``, the camera prior pulls toward the stage's start
-                poses with ``sigma_px``).
-            split_depth_step: In a joint Schur solve, cap the line-search
-                scaling of each edge's own depth step ``dl_own`` at 1 when
-                extrapolating (``scale > 1``); ``False`` scales the full depth
-                step uniformly with the camera step.
             gt_path: GT COLMAP model; enables AUC tracking (excluded from
                 the timing).
             opt: Scratch export folder used for the AUC evaluations.
             auc_every: Iterations between two AUC evaluations.
         """
-        assert schedule in ("joint", "pose_then_depth", "pose", "depth_last")
+        cfg = resolve_config(config)
+        if isinstance(feature_stage, Mapping):
+            _parse_feature_levels(feature_stage.get("levels", ()))
         if (
             feature_stage is not None
             and getattr(self, "image_path_list", None) is None
@@ -5589,26 +5227,26 @@ class EPOLM(EPO):
                 "feature_stage reads the images from disk again: not for an "
                 "instance built in memory (from_ff)"
             )
-        self.lm_distortion = distortion
+        self.lm_distortion = cfg.distortion
         act = {
-            n: o and (distortion or n not in ("k1", "k2"))
-            and (principal_point or n not in ("cx", "cy"))
+            n: o and (cfg.distortion or n not in ("k1", "k2"))
+            and (cfg.principal_point or n not in ("cx", "cy"))
             for n, o in self.intr_optim.items()
         }  # fmt: skip
         act["k2"] = act["k2"] and "k2" in self.lm_params
         self._intr_act = act
         self._lm_ext = act["k2"] or act["cx"] or act["cy"]
-        self._intr_from = int(intrinsics_from)
         self.set_fixed_images(fixed_images, dropped_images, query_depth)
-        if fixed_poses and schedule != "joint":
+        if fixed_poses and cfg.schedule != "joint":
             raise ValueError("fixed_poses: schedule='joint' (only the depth moves)")
         self._fixed_poses = bool(fixed_poses)
-        self._check_last_stage_options(
-            depth, fine_edges, mutual_check, release, oriented, lm_backend
-        )
-        # The pair re-test: at the top_up_at points of a mapping run.
+        fine_edges = cfg.fine_edges
+        fine_size = cfg.fine_size
+        mutual_check = cfg.mutual_check
+        self._check_last_stage_options(fine_edges, mutual_check, cfg.oriented)
+        # Re-test pairs after the warm start and after the last stage on mapping runs.
         mapping = fixed_images is None and dropped_images is None
-        rg_at = _retest_points(top_up_at, mapping)
+        self._refit_state = self._feature_swapped = None
         on_disk = (
             getattr(self, "image_path_list", None) is not None
             or getattr(self, "_fine_loader", None) is not None
@@ -5620,35 +5258,22 @@ class EPOLM(EPO):
                 f"stage keeps {self.images_size} px"
             )
             fine_size = None
-        self.set_depth_mode(depth)
-        self._pair_args = (max_pairs, pair_draw)  # retest_pairs draws as this call
-        self.set_pairs(max_pairs, pair_draw)
-        # torch.compile's CUDA backend is Triton too, so it compiles only
-        # where the kernels run: the CPU / Mac path must not need a compiler.
-        self.lm_compiled = compiled and on_triton(self.edges_padded.params)
-        self.lm_backend = lm_backend
-        if depth_field not in (None, "affine"):
-            raise ValueError(f"depth_field: None or 'affine', got {depth_field!r}")
-        if depth_field is not None and depth != "pixel":
-            raise ValueError("depth_field needs depth='pixel'")
-        self._depth_field = depth_field
+        self._max_pairs = cfg.max_pairs
+        self.set_pairs(cfg.max_pairs)
+        if cfg.depth_field not in (None, "affine"):
+            raise ValueError(f"depth_field: None or 'affine', got {cfg.depth_field!r}")
+        self._depth_field = cfg.depth_field
         # 1. Warm start: once per object, never with a fixed map (Adam would
-        #    move it). Snapshot the raw pre-GD state when magnified cross-scale
-        #    pairs exist so _run_coarse can compete the unperturbed basin.
+        #    move it).
         t_warm = 0.0
         fixed = bool(self.fixed_mask.any()) or self._fixed_poses
         mag = getattr(self, "_mag", None)
-        self._raw_params_snap = None
         if (
-            warm_start
+            cfg.warm_start
             and self._warm_pending
             and not fixed
             and getattr(self, "len_viewgraph", 0) > 0
         ):
-            if mag is not None:
-                self._raw_params_snap = {
-                    k: v.clone() for k, v in self.lm_params.items()
-                }
             t_warm = self._gd_warm_start()
         else:
             # Pose construction can capture the MLP even on a fixed window.
@@ -5657,7 +5282,7 @@ class EPOLM(EPO):
         self.regate_info = {}
         if not hasattr(self, "_regate_base"):  # the construction's size
             self._regate_base = self.images_size
-        if "warm" in rg_at:
+        if mapping:
             self.regate_info["warm"] = self.retest_pairs(self.lm_params)
             t_warm += self.regate_info["warm"]["secs"]  # timed as optimisation
             mag = getattr(self, "_mag", None)
@@ -5670,55 +5295,53 @@ class EPOLM(EPO):
         #     geometrically coupled through every stage. Target PP derivatives
         #     are scaled by 2^-k in Torch and Triton, so no global PP freeze is
         #     needed.
-        attach = (
-            mag is not None
-            and depth == "pixel"
-            and fixed_images is None
-            and dropped_images is None
-        )
+        attach = mag is not None and fixed_images is None and dropped_images is None
         if not attach and getattr(self, "_keep_rows", False):
             self._keep_rows = False
-            self.set_pairs(max_pairs, pair_draw)
+            self.set_pairs(cfg.max_pairs)
         elif attach and not getattr(self, "_attached", False):
             self._build_level_dts()
             self._keep_rows = True
             self._frozen_pp_cams = []
             self._attached = True
-            self.set_pairs(max_pairs, pair_draw)
+            self.set_pairs(cfg.max_pairs)
         elif attach and not getattr(self, "_keep_rows", False):
             self._keep_rows = True
-            self.set_pairs(max_pairs, pair_draw)
+            self.set_pairs(cfg.max_pairs)
         if self.num_pairs == 0:
             raise ValueError("the viewgraph has no pair: nothing to optimize")
         self._lens = self._lens_groups()
         self._n_lens = int(self._lens.max()) + 1
         self._cam_scale = (
-            camera_depth_scale and self._n_lens > 1 and depth == "pixel"
-            and self._depth_free and not bool(self.fixed_mask.any())
-        )  # fmt: skip
+            self._n_lens > 1 and self._depth_free and not bool(self.fixed_mask.any())
+        )
         if self._cam_scale:
             first = int(self.free_mask.nonzero()[0])
             self._scale_gauge_cam = int(self._lens[self.images_cams_ids[first, 1]])
             self._img_lens = self._lens[self.images_cams_ids[:, 1]]
         else:
             self._img_lens = None
-        scalar = isinstance(clamp_max, int | float)
-        clamps = (clamp_max,) if scalar else tuple(clamp_max)
-        self._pp_prior = self._principal_point_prior(principal_point_sigma)
-        self._scaled_floor = bool(scaled_floor)
-        self._split_depth_step = bool(split_depth_step)
-        self._on_cfg, self._on, self._on_cache, self._on_untimed = (
-            oriented, None, None, 0.0,
-        )  # fmt: skip
+        clamps = cfg.clamp_max
+        huber_delta = cfg.huber_delta
+        self._pp_prior = self._principal_point_prior(cfg.principal_point_sigma)
+        self._scaled_floor = bool(cfg.scaled_floor)
+        self._split_depth_step = bool(cfg.split_depth_step)
+        self._on_cfg, self._on, self._on_untimed = cfg.oriented, None, 0.0
         self._on_primed, self._on_primed_key = False, None
-        self._tangent_cfg, self._site = self._check_tangent(tangent, fine_edges), None
+        self._tangent_cfg, self._site = (
+            self._check_tangent(cfg.tangent, fine_edges),
+            None,
+        )
         self._ph, self._pw, self._ph_ctx = None, None, None
+        # visible_only: per-stage hidden fractions (_vis) and per-row uint8
+        # visibility weights (_vis_pw) read by _geo() when _pw is absent.
+        self._vis, self._vis_pw = ([] if cfg.visible_only else None), None
         self._fine_grey_for_tangent = self._tangent_cfg is not None and (
-            self._tangent_cfg.get("stages", "anneal") != "anneal" or anneal > 0
+            self._tangent_cfg.get("stages", "anneal") != "anneal" or cfg.anneal > 0
         )
         self._ph_cfg = None
-        if photometric:
-            extra = {} if photometric is True else dict(photometric)
+        if cfg.photometric:
+            extra = {} if cfg.photometric is True else dict(cfg.photometric)
             self._ph_cfg = {**PHOTOMETRIC, **extra}
             if self._ph_cfg["weight"] is not None:
                 photo_weight_form(self._ph_cfg["weight"])  # raises on a bad form
@@ -5726,22 +5349,26 @@ class EPOLM(EPO):
         self._new_probe_graph()
         if self._triton_rows():
             self._lm_warm = False
-        self._warm_up(params, clamps[0], huber_delta, chunk_rows)  # not timed
+        self._warm_up(params, clamps[0], huber_delta, _CHUNK_ROWS)  # not timed
         t_start = time.perf_counter()
         auc_time = 0.0 if gt_path is None else self._track_auc(params, gt_path, opt, 0)
         self.loss_list, self.lm_log, step = [], [], 0
         opts = {
-            "lambda_init": lambda_init, "lambda_min": lambda_min,
-            "lambda_max": lambda_max, "rtol": rtol, "huber_delta": huber_delta,
-            "schedule": schedule, "fix_first_pose": fix_first_pose,
-            "chunk_rows": chunk_rows, "line_search": line_search,
-            "lambda_update": lambda_update,
-        }  # fmt: skip
-        self._prior_sigma = prior_sigma_px
-        self._prior_ref = None if prior_sigma_px is None else self._prior_reference()
-        total = math.inf if max_total_iterations is None else max_total_iterations
-        caps = (max_num_iterations, max_coarse_iterations or math.inf, total)
-        starts = (False, True) if multi_start and schedule == "depth_last" else (False,)
+            "huber_delta": huber_delta,
+            "schedule": cfg.schedule,
+            "chunk_rows": _CHUNK_ROWS,
+        }
+        self._prior_on, self._prior_ref, self._prior_sigma = False, None, None
+        total = (
+            math.inf if cfg.max_total_iterations is None else cfg.max_total_iterations
+        )
+        caps = (
+            cfg.max_num_iterations,
+            cfg.max_coarse_iterations or math.inf,
+            total,
+        )
+        n_free = 0 if self._fixed_poses else int(self.free_mask.sum())
+        smooth = cfg.schedule == "depth_last" and n_free > 4
         auc = (gt_path, opt, auc_every)
         # 1b. The fine stage's inputs (images and depth maps at fine_size) are
         #     decoded and resized on a CPU thread meanwhile; the fine stage
@@ -5753,29 +5380,27 @@ class EPOLM(EPO):
                 self._prefetch = InputPrefetch(self, fine_size, fn=fine_fn)
             elif getattr(self, "image_path_list", None) is not None:
                 self._prefetch = InputPrefetch(self, fine_size)
-        # 2. Coarse stages from every start; the best start's state continues.
-        params, step, dt = self._run_coarse(
-            params, clamps, starts, caps, auc, opts, mutual_check
-        )
+        # 2. Coarse stages (smooth first stage for depth_last with >4 free cameras).
+        params, step, dt = self._run_coarse(params, clamps, smooth, caps, auc, opts)
         auc_time += dt
         # 3. Last stage, with whatever the caps left of the iteration budget.
-        if schedule == "depth_last":
+        if cfg.schedule == "depth_last":
             opts["schedule"] = "pose_then_depth"
-        iters = min(max_num_iterations, total - step)
+        iters = min(cfg.max_num_iterations, total - step)
         self.last_stage_info = {}
-        self._last_drop = None
         self._edge_w = None
-        # see _compact_edges; with fine edges only the fine stage's check
-        # is undone (the last stage's edges are re-extracted anyway)
-        self._releasing = bool(release) and anneal > 0 and fine_edges is None
         if getattr(self, "_attached", False) and self._mag is not None:
             self.last_stage_info.update(self.magnified_info)
         last = (clamps[-1], len(clamps) - 1, mutual_check)
-        if iters > 0 and not (fine_edges is not None and fine_replaces_last):
-            params, step, dt = self._last_stage(params, step, iters, auc, opts, last)
+        # Keep per-edge depth curvatures from the last stage for carry_depth.
+        carry = bool(cfg.carry_depth) and fine_edges is not None and "a" in params
+        if iters > 0:
+            o_last = {**opts, "keep_h": True} if carry else opts
+            params, step, dt = self._last_stage(params, step, iters, auc, o_last, last)
             auc_time += dt
-        self._on_cache = None  # free cached fields if _last_stage was skipped
-        if "last" in rg_at:
+        last_h = getattr(self, "_last_h", None) if carry else None
+        self._last_h = None
+        if mapping:
             self.regate_info["last"] = self.retest_pairs(
                 params, bool(getattr(self, "_magnified_attach", None))
             )
@@ -5793,31 +5418,27 @@ class EPOLM(EPO):
             last = (clamp_last, last[1], mutual_check)
         try:
             if fine_edges is not None:
-                self._releasing = bool(release) and anneal > 0
-                iters = min(max_num_iterations, total)
+                iters = min(cfg.max_num_iterations, total)
                 params, step, untimed = self._fine_stage(
-                    params, fine_edges, step, iters, auc, opts, last, fine_size
+                    params, fine_edges, step, iters, auc, opts, last, fine_size, last_h
                 )
-            # 5. Anneal: halve the clamp and the Huber threshold, stage by stage,
-            #    after undoing the last check and the per-edge depth (release).
+            # 5. Anneal: halve the clamp and the Huber threshold, stage by stage.
             stage = last[1] + (fine_edges is not None)
-            if release and anneal > 0:
-                params = self._release(params)
-            if anneal > 0:
+            if cfg.anneal > 0:
                 o = dict(opts, huber_delta=huber_delta / 2)
                 self._tangent_setup(params, clamp_last / 2, o, "anneal_")
             # 5b. The feature stage's images (at the maps' resolution) decode on
             #     a CPU thread meanwhile (as the fine stage's, 1b).
             self._fprefetch = None
             if feature_stage is not None:
-                cfg = {
+                fcfg = {
                     **FEATURE_STAGE,
                     **({} if feature_stage is True else feature_stage),
                 }
                 if getattr(self, "image_path_list", None) is not None:
-                    size = self._feature_max_edge(cfg)  # a device read: main thread
+                    size = self._feature_max_edge(fcfg)  # a device read: main thread
                     self._fprefetch = InputPrefetch(self, size, fn=_feature_images)
-            for k in range(1, anneal + 1):
+            for k in range(1, cfg.anneal + 1):
                 o = dict(opts, huber_delta=huber_delta / 2**k)
                 depth_on = self._depth_free and o["schedule"] != "pose"
                 need_proj = (
@@ -5825,7 +5446,7 @@ class EPOLM(EPO):
                 )
                 if need_proj:
                     o["keep_h"] = True
-                iters = min(max_num_iterations, total)
+                iters = min(cfg.max_num_iterations, total)
                 self._oriented_rebin(params)
                 params, step, dt = self._run_stage(
                     params, clamp_last / 2**k, stage + k, step, iters, auc, **o
@@ -5841,7 +5462,12 @@ class EPOLM(EPO):
                         }
                         h = self._jacobian(params, True, None, kw)[3]["h"]
                     self._project_depth_field(params["a"], h)  # once (depth_field)
-                if k == anneal > 1 and self._depth_field and "a" in params and depth_on:
+                if (
+                    k == cfg.anneal > 1
+                    and self._depth_field
+                    and "a" in params
+                    and depth_on
+                ):
                     params = self._refit_depth(
                         params,
                         4 * clamp_last / 2**k,
@@ -5849,16 +5475,19 @@ class EPOLM(EPO):
                         o["chunk_rows"],
                     )
             # 5c. The last stage once more from its own end (restart_last).
-            if restart_last > 0:
-                o = dict(opts, huber_delta=huber_delta / 2**anneal)
+            if cfg.restart_last > 0:
+                o = dict(opts, huber_delta=huber_delta / 2**cfg.anneal)
                 params, step, dt = self._run_stage(
-                    params, clamp_last / 2**anneal, stage + anneal + 1, step,
-                    restart_last, auc, **o,
+                    params, clamp_last / 2**cfg.anneal, stage + cfg.anneal + 1, step,
+                    cfg.restart_last, auc, **o,
                 )  # fmt: skip
                 auc_time += dt
         finally:
             self._ph_ctx = None
             self._fine_grey = None
+            if self._vis is not None:
+                self.last_stage_info["hidden"] = self._vis
+                self._vis = self._vis_pw = None
         # 6. Optional featuremetric stage on the same edges (_feature_stage).
         # The edge stages' result is kept for lm_helpers.fallback, which
         # decides on it, not on the featuremetric one (ETH3D bridge: deciding
@@ -5866,18 +5495,21 @@ class EPOLM(EPO):
         self._pre_feature = None
         if feature_stage is not None:
             self._pre_feature = {k: v.clone() for k, v in params.items()}
-            o = dict(opts, huber_delta=huber_delta / 2**anneal)
-            iters = min(max_num_iterations, total)
+            o = dict(opts, huber_delta=huber_delta / 2**cfg.anneal)
+            iters = min(cfg.max_num_iterations, total)
             params, step, dt = self._feature_stage(
-                params, cfg, clamp_last / 2**anneal, stage + anneal + 1, step,
+                params, fcfg, clamp_last / 2**cfg.anneal, stage + cfg.anneal + 1, step,
                 iters, auc, o,
             )  # fmt: skip
             auc_time += dt
+            params = self._transfer_swapped_depth(params)
+        if mapping:
+            self._refit_state = bool(cfg.visible_only)
         self.completed_iterations = step
         self._sync()
         lm_time = time.perf_counter() - t_start - auc_time - untimed - self._on_untimed
         # The export, the MRE and later calls read EPO's isotropic fields.
-        self._on, self._on_cache = None, None
+        self._on = None
         self._site = None
         self._ph, self._pw, self._ph_ctx = None, None, None
         self.timings["total_optimization"] = t_warm + lm_time
@@ -5887,7 +5519,7 @@ class EPOLM(EPO):
         self._rows.pop("plans", None)
         self._rows.pop("segments", None)
         self._geo_cache = None
-        self._scale_t = self._last_drop = self._prior_ref = None
+        self._scale_t = self._prior_ref = None
         self._write_back(params)
         if gt_path is not None:
             self.to_colmap(opt, save_points=False, verbose=False)

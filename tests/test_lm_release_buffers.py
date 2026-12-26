@@ -7,7 +7,7 @@ import weakref
 import pytest
 import torch
 
-from epo.epolm import EPOLM
+from epo.epolm import EPOLM, SolverConfig
 from epo.lm_helpers.fallback import _release_gpu
 from epo.lm_helpers.solve import solve_schur
 from epo.lm_helpers.system import _segments
@@ -38,16 +38,17 @@ def _scene():
 
 def _run_forward(epo):
     return epo(
-        clamp_max=3.0,
-        schedule="joint",
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=(),
+        SolverConfig(
+            clamp_max=3.0,
+            schedule="joint",
+            max_num_iterations=1,
+            fine_edges=None,
+            mutual_check=None,
+            oriented=None,
+            tangent=None,
+            anneal=0,
+            restart_last=0,
+        )
     )
 
 
@@ -78,7 +79,7 @@ def test_forward_releases_buffers_and_rebuilds_them_on_demand(tmp_path, monkeypa
 
     with torch.no_grad():
         _, H, g, land = epo._evaluate(epo.lm_params, True, 3.0, 0.5, 512)
-        active = epo._active_mask(depth=True, fix_first_pose=True)
+        active = epo._active_mask()
         dc, dl = solve_schur(H, g, land, 0.1, active)
     assert torch.isfinite(dc).all() and torch.isfinite(dl).all()
     assert epo._rows["land_buf"]["V"] is land["V"]

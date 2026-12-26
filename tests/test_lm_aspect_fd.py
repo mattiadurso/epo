@@ -88,12 +88,8 @@ def _state(base, geo, rows):
     q, t = base["q"].cpu().double(), base["t"].cpu().double()
     R = quat_to_rotmat(q)
     src, tgt = rows["src"].cpu(), rows["tgt"].cpu()
-    if "a" in base:
-        a = base["a"].cpu().double()[src]
-        b = torch.zeros_like(a[:, :1])
-    else:
-        ab = base["ab"].cpu().double()[src]
-        a, b = ab[:, 0:1], ab[:, 1:2]
+    a = base["a"].cpu().double()[src]
+    b = torch.zeros_like(a[:, :1])
     return {
         "xy": geo["edges"].cpu().double()[src],
         "z": geo["depth"].cpu().double()[src], "a": a, "b": b,
@@ -238,13 +234,12 @@ def test_independent_model_is_gd_camera():
     assert (uv[..., 1] - v)[ok].abs().max() < 1e-9
 
 
-@pytest.mark.parametrize("per_pixel", [False, True])
 @pytest.mark.parametrize("layout", ["k1", "ext"])
-def test_row_jacobian_matches_finite_differences(layout, per_pixel):
+def test_row_jacobian_matches_finite_differences(layout):
     """Torch rows: residual, validity and every Jacobian column match the
     independent model to float64 precision; the Jacobian with the aspect
     left out of the derivatives (the forward kept) misses by far more."""
-    base, geo, rows = _scene(layout, per_pixel)
+    base, geo, rows = _scene(layout, per_pixel=True)
     ext = layout == "ext"
     n_cam = 22 if ext else 16
     r_fd, valid, J_fd, trusted = _fd(_state(base, geo, rows), n_cam)

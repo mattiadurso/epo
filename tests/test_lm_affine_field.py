@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import pytest
 import torch
 
-from epo.epolm import EPOLM
+from epo.epolm import EPOLM, SolverConfig
 from epo.lm_helpers import build_rows, lm_system, rotmat_to_quat
 from epo.modules.base_module import BaseModule
 
@@ -241,9 +241,9 @@ def test_real_lm_system_land_h_feeds_project_depth_field():
 def _stage_mock(end_accepted):
     """Bare ``EPOLM`` recording landmark passes through ``_run_stage``."""
     lm = object.__new__(EPOLM)
-    lm._depth_free, lm.depth_mode = True, "pixel"
+    lm._depth_free = True
     lm.loss_list, lm.lm_log = [], []
-    lm._active_mask = lambda depth, fix_first_pose: torch.tensor([True, True])
+    lm._active_mask = lambda: torch.tensor([True, True])
     lm._scale_active = lambda depth_active: False
     lm._photo_stage = lambda params, clamp, chunk: None
     hs = [torch.tensor([[1.0, 2.0, 0.0]]), torch.tensor([[3.0, 4.0, 0.0]])]
@@ -256,7 +256,7 @@ def _stage_mock(end_accepted):
         built.append(h)
         return torch.tensor(1.0), None, None, {"h": h, "V": None}
 
-    def lm_step(st, active, depth_active, cost_kw, opts):
+    def lm_step(st, active, depth_active, cost_kw):
         if not depth_active or end_accepted:
             st["H"] = st["g"] = st["land"] = None
             return True, 0.0
@@ -277,11 +277,7 @@ def _stage_mock(end_accepted):
 def test_run_stage_retains_cloned_last_h_only_when_requested(end_accepted):
     """``_run_stage`` clears ``_last_h`` on entry, leaves it ``None`` unless
     ``keep_h=True``, and stores a clone (no CUDA-graph pool aliasing)."""
-    opts = {
-        "huber_delta": 0.5, "chunk_rows": 64, "schedule": "pose_then_depth",
-        "fix_first_pose": True, "lambda_init": 1e-1, "lambda_max": 1e5,
-        "lambda_update": True, "rtol": 1e-4,
-    }  # fmt: skip
+    opts = {"huber_delta": 0.5, "chunk_rows": 64, "schedule": "pose_then_depth"}
     lm, _ = _stage_mock(end_accepted)
     lm._last_h = torch.zeros(1, 3)  # stale from an earlier stage: must clear
     lm._run_stage({"a": torch.zeros(1, 3)}, 1.5, 3, 0, 10, (None, None, 5), **opts)
@@ -311,10 +307,11 @@ def _forward_shell():
     lm._mag = lm._geometry_graph = None
     lm._rows = {}
     lm.poses = SimpleNamespace(_graphed_mlp=None)
-    lm._warm_pending, lm._depth_free, lm.depth_mode = False, True, "pixel"
+    lm._warm_pending, lm._depth_free = False, True
     lm._lens_groups = lambda: torch.zeros(1, dtype=torch.long)
     lm.set_fixed_images = lm._check_last_stage_options = lambda *a: None
-    lm.set_depth_mode = lm.set_pairs = lm._warm_up = lambda *a: None
+    lm.set_pairs = lm._warm_up = lambda *a: None
+    lm.retest_pairs = lambda *a, **k: {"secs": 0.0}
     lm._principal_point_prior = lm._check_tangent = lambda *a: None
     lm._tangent_setup = lm._oriented_rebin = lambda *a: None
     lm._run_coarse = lambda p, *a: (p, 0, 0.0)
@@ -353,12 +350,21 @@ def test_forward_anneal1_h_wiring_and_fallback_guards(case):
     lm._refit_depth = lambda p, *a: (refit_calls.append(a), p)[1]
 
     lm.forward(
-        clamp_max=(3.0,), huber_delta=0.5, fine_edges=None, mutual_check=None,
-        oriented=None, tangent=None, photometric=False, top_up_at=None,
-        warm_start=False, multi_start=False, restart_last=0, anneal=2,
-        depth_field="affine",
-        schedule="pose" if case == "pose_schedule" else "depth_last",
-    )  # fmt: skip
+        SolverConfig(
+            clamp_max=(3.0,),
+            huber_delta=0.5,
+            fine_edges=None,
+            mutual_check=None,
+            oriented=None,
+            tangent=None,
+            photometric=False,
+            warm_start=False,
+            restart_last=0,
+            anneal=2,
+            depth_field="affine",
+            schedule="pose" if case == "pose_schedule" else "depth_last",
+        )
+    )
     assert lm._last_h is None
     if case == "cached":
         assert keep_flags == [True, False] and len(seen_h) == 1

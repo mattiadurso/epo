@@ -12,6 +12,57 @@ from epo.triton_dev.lm_helpers.system.common import _cr
 
 
 @triton.jit
+def _norm_to_fp16_nhwc_kernel(
+    x_ptr, out_ptr, n_pix, hw,
+    m0, m1, m2, s0, s1, s2,
+    IS_U8: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    """Single-pass ``(B, 3, H, W)`` uint8/float to ImageNet-normalised fp16 NHWC."""
+    p = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    ok = p < n_pix
+    hw64 = tl.zeros((), dtype=tl.int64) + hw
+    b = p // hw64
+    rem = p - b * hw64
+    base = b * 3 * hw64 + rem
+    z = 0 if IS_U8 else 0.0
+    r = tl.load(x_ptr + base, mask=ok, other=z).to(tl.float32)
+    g = tl.load(x_ptr + base + hw64, mask=ok, other=z).to(tl.float32)
+    bl = tl.load(x_ptr + base + 2 * hw64, mask=ok, other=z).to(tl.float32)
+    if IS_U8:
+        r = tl.div_rn(r, 255.0)
+        g = tl.div_rn(g, 255.0)
+        bl = tl.div_rn(bl, 255.0)
+    r = tl.div_rn(r - m0, s0).to(tl.float16)
+    g = tl.div_rn(g - m1, s1).to(tl.float16)
+    bl = tl.div_rn(bl - m2, s2).to(tl.float16)
+    dst = p * 3
+    tl.store(out_ptr + dst, r, mask=ok)
+    tl.store(out_ptr + dst + 1, g, mask=ok)
+    tl.store(out_ptr + dst + 2, bl, mask=ok)
+
+
+def norm_to_fp16_nhwc_triton(x, mean, std):
+    """Fused ``(B, 3, H, W)`` uint8/float to ``(B, 3, H, W)`` fp16 ``channels_last``."""
+    xc = x.contiguous()
+    B, C, H, W = xc.shape
+    assert C == 3, f"expected 3 RGB channels, got {C}"
+    out = torch.empty((B, H, W, 3), device=xc.device, dtype=torch.float16)
+    n_pix = B * H * W
+    if n_pix == 0:
+        return out.permute(0, 3, 1, 2)
+    block = 1024
+    with torch.cuda.device(xc.device):
+        _norm_to_fp16_nhwc_kernel[(triton.cdiv(n_pix, block),)](
+            xc, out, n_pix, H * W,
+            float(mean[0]), float(mean[1]), float(mean[2]),
+            float(std[0]), float(std[1]), float(std[2]),
+            IS_U8=(xc.dtype == torch.uint8), BLOCK=block,
+            enable_fp_fusion=False, num_warps=4,
+        )  # fmt: skip
+    return out.permute(0, 3, 1, 2)
+
+
+@triton.jit
 def _bias_relu_kernel(
     x, b, n, HW, C: tl.constexpr, NHWC: tl.constexpr, BLOCK: tl.constexpr
 ):

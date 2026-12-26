@@ -108,7 +108,6 @@ def _make_synthetic_epo(device, mixed_res=False):
     sd_params[..., 0] = a_edge
 
     epo = SimpleNamespace(
-        depth_mode="pixel",
         use_depth_confidence=False,
         fixed_mask=torch.zeros(N, device=device, dtype=torch.bool),
         _rows={"free_depth": torch.ones(N, device=device, dtype=torch.bool)},
@@ -263,15 +262,7 @@ def test_swap_feature_corners_guards_confidence_nan_and_roles():
         assert not (epo.edges_padded.params[..., 0][r_cf["swapped"]] >= 58.0).any()
         restore_feature_corners(epo, p_cf, r_cf)
 
-    # 5. Non-pixel depth & missing depth map -> clean no-op
-    epo.depth_mode = "image"
-    assert (
-        swap_feature_corners(
-            epo, {"ab": torch.zeros(2, 2)}, maps, hw, scale, parse_feature_corners(True)
-        )[1]
-        is None
-    )
-    epo.depth_mode = "pixel"
+    # 5. Missing depth map -> clean no-op
     epo.images = {"img_0.png": {}}
     assert (
         swap_feature_corners(epo, params, maps, hw, scale, parse_feature_corners(True))[
@@ -323,7 +314,6 @@ def test_feature_stage_defaults_rollback_and_cleanup_independence(monkeypatch):
         d.device = torch.device("cpu")
         d.dtype = torch.float32
         d.num_images = 2
-        d.depth_mode = "pixel"
         d.use_depth_confidence = False
         d.fixed_mask = epo_ns.fixed_mask
         d.images = epo_ns.images
@@ -332,8 +322,6 @@ def test_feature_stage_defaults_rollback_and_cleanup_independence(monkeypatch):
         d.pad_masks = epo_ns.pad_masks
         d.sampled_depth = epo_ns.sampled_depth
         d.images_hw = epo_ns.images_hw
-        d.lm_backend = "torch"
-        d.lm_compiled = False
         d._rows = {
             "src": torch.tensor([0, 1], dtype=torch.long),
             "starts": torch.tensor([0, 1, 2], dtype=torch.long),
@@ -349,7 +337,7 @@ def test_feature_stage_defaults_rollback_and_cleanup_independence(monkeypatch):
         d._fprefetch = None
         d.last_stage_info = {}
         d._sync = lambda: None
-        d._drop_graphs = lambda: None
+        d._drop_graphs = lambda keep_land=False: None
         d._triton_rows = lambda: False
         return d, params, maps, hw
 

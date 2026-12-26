@@ -88,8 +88,8 @@ class Relocalizer:
         self.encoding = encode_map(network, map_images, self.size)
         self.retrieval = Retrieval(descriptors["map"], map_images.w2c)
         self.query_descriptors = descriptors["query"]
-        # Every solve builds an EPO-LM, which collects garbage: the network
-        # and the map, which stay, are taken out of what a collection walks.
+        # Take the long-lived network and map out of what cyclic garbage
+        # collection walks across subsequent query solves.
         gc.freeze()
 
     def _cameras(self, query, top, file_size):

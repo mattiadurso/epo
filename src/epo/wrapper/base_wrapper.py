@@ -245,8 +245,9 @@ class BaseWrapper:
 
     @staticmethod
     def _randomly_limit_trues(mask: np.ndarray, max_trues: int) -> np.ndarray:
-        """Randomly keep at most ``max_trues`` True entries of a boolean mask.
-        Used to limit the number of points for COLMAP.
+        """Keep a uniform random sample of at most ``max_trues`` True entries.
+
+        Used to limit the number of 3D points written for COLMAP.
         """
         true_indices = np.flatnonzero(mask)
         if true_indices.size <= max_trues:
@@ -549,6 +550,150 @@ class BaseWrapper:
         """
         raise NotImplementedError(f"{type(self).__name__} must implement _run_model()")
 
+    def _cameras_reconstruction(self, preds, base_image_paths, coords, canvas):
+        """Cameras-and-poses-only pycolmap model (no 3D points), in original pixels."""
+        from epo.wrapper.to_colmap import build_without_tracks
+
+        empty = np.zeros((0, 3), dtype=np.float64)
+        rec = build_without_tracks(
+            empty,
+            empty,
+            np.zeros((0, 3), dtype=np.uint8),
+            preds["extrinsic"],
+            preds["intrinsic"],
+            np.array([canvas[1], canvas[0]]),
+            shared_camera=False,
+            camera_type="PINHOLE",
+        )
+        return self._framed_reconstruction(
+            rec, base_image_paths, coords, preds["centred"]
+        )
+
+    @staticmethod
+    def _sample_flat_indices(mask: np.ndarray, max_trues: int, seed: int) -> np.ndarray:
+        """Uniformly sample up to ``max_trues`` flat indices where ``mask`` is True."""
+        if max_trues <= 0:
+            return np.empty(0, dtype=np.int64)
+        flat = mask.ravel()
+        n = flat.size
+        rng = np.random.default_rng(seed)
+        if n > 8 * max_trues:
+            probe = rng.integers(0, n, size=min(n, 4 * max_trues))
+            hits = probe[flat[probe]]
+            if hits.size >= max_trues:
+                hits.sort()
+                uniq = hits[np.r_[True, hits[1:] != hits[:-1]]]
+                if uniq.size >= max_trues:
+                    picks = rng.choice(
+                        uniq.size, size=max_trues, replace=False, shuffle=False
+                    )
+                    return np.sort(uniq[picks])
+        idx = np.flatnonzero(flat)
+        if idx.size <= max_trues:
+            return idx
+        picks = rng.choice(idx.size, size=max_trues, replace=False, shuffle=False)
+        return np.sort(idx[picks])
+
+    @staticmethod
+    def _unproject_flat(preds: dict, shape: tuple[int, int, int], idx: np.ndarray):
+        """Vectorized world points, ``(x, y, f)`` and RGB at flat pixel ``idx``."""
+        if idx.size == 0:
+            empty = np.zeros((0, 3), dtype=np.float64)
+            return empty, empty, np.zeros((0, 3), dtype=np.uint8)
+        _, height, width = shape
+        hw = height * width
+        f = idx // hw
+        rem = idx - f * hw
+        v, u = rem // width, rem % width
+        if "points" in preds:
+            xyz = preds["points"][f, v, u].astype(np.float64)
+        else:
+            z = (
+                np.asarray(preds["depth_map"])
+                .reshape(shape)[f, v, u]
+                .astype(np.float64)
+            )
+            k = preds["intrinsic"][f].astype(np.float64)
+            cam = np.empty((idx.size, 3), dtype=np.float64)
+            cam[:, 0] = (u - k[:, 0, 2]) / k[:, 0, 0] * z
+            cam[:, 1] = (v - k[:, 1, 2]) / k[:, 1, 1] * z
+            cam[:, 2] = z
+            ext = preds["extrinsic"][f].astype(np.float64)
+            xyz = np.einsum("pi,pij->pj", cam - ext[:, :3, 3], ext[:, :3, :3])
+        xyf = np.column_stack((u, v, f)).astype(np.float64)
+        return xyz, xyf, preds["points_rgb"][f, v, u]
+
+    @staticmethod
+    def _clip_points_mask(xyz: np.ndarray, extrinsics: np.ndarray):
+        """Boolean mask keeping points within ``POINT_RADIUS_FACTOR`` of the rig."""
+        from epo.helpers.reconstruction import POINT_RADIUS_FACTOR
+
+        if len(xyz) == 0 or len(extrinsics) < 2:
+            return None
+        ext = np.asarray(extrinsics, dtype=np.float64)
+        centres = -np.einsum("nji,nj->ni", ext[:, :3, :3], ext[:, :3, 3])
+        origin = centres.mean(0)
+        radius = float(np.linalg.norm(centres - origin, axis=1).max())
+        if radius <= 0:
+            return None
+        dist = np.linalg.norm(xyz - origin, axis=1)
+        bound = POINT_RADIUS_FACTOR * max(radius, float(np.median(dist)))
+        keep = dist <= bound
+        return None if keep.all() else keep
+
+    def _write_async_output(
+        self, base_image_paths, bg_preds, size, conf_thres, max_points, seed,
+        depths, out_path, save_depth, timings,
+    ):  # fmt: skip
+        """Build 3D points on CPU and write the COLMAP model, depths and timings."""
+        from epo.wrapper.to_colmap import build_without_tracks
+
+        mask = self._conf_mask(bg_preds, conf_thres)
+        idx = BaseWrapper._sample_flat_indices(mask, max_points, seed)
+        xyz, xyf, rgb_pts = BaseWrapper._unproject_flat(bg_preds, mask.shape, idx)
+        keep = BaseWrapper._clip_points_mask(xyz, bg_preds["extrinsic"])
+        if keep is not None:
+            xyz, xyf, rgb_pts = xyz[keep], xyf[keep], rgb_pts[keep]
+        rec = build_without_tracks(
+            xyz, xyf, rgb_pts, bg_preds["extrinsic"], bg_preds["intrinsic"],
+            np.array([size[1], size[0]]), shared_camera=False, camera_type="PINHOLE",
+        )  # fmt: skip
+        self._framed_reconstruction(
+            rec, base_image_paths, bg_preds["coords"], bg_preds["centred"]
+        )
+        os.makedirs(out_path, exist_ok=True)
+        self._write_model(rec, out_path)
+        if save_depth:
+            torch.save(depths, os.path.join(out_path, "depths.pth"))
+        with open(os.path.join(out_path, "timings.txt"), "w") as f:
+            f.writelines(f"{k}: {v:.4f} s\n" for k, v in timings.items())
+
+    def _make_async_writer(
+        self, base_image_paths, preds, images, canvas, conf_thres, max_points,
+        depths, out_path, save_depth, timings,
+    ):  # fmt: skip
+        """Return a closure writing ``sparse_<model>`` without the GPU."""
+        from functools import partial
+
+        # Only ``colmap_binary`` is copied onto the lightweight shell, so
+        # ``_conf_mask``, ``_write_model`` and ``_camera_to_original`` must not
+        # rely on other instance attributes.
+        shell = object.__new__(type(self))
+        shell.colmap_binary = self.colmap_binary
+        size = tuple(canvas)
+        rgb = (
+            images
+            if tuple(images.shape[-2:]) == size
+            else F.interpolate(images, size=size, mode="bilinear", align_corners=False)
+        )
+        pts_rgb = (rgb.float() * 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+        bg_preds = {**preds, "points_rgb": pts_rgb}
+        seed = int(np.random.randint(2**31))
+        return partial(
+            shell._write_async_output, base_image_paths, bg_preds, size,
+            conf_thres, max_points, seed, dict(depths), out_path, save_depth, timings,
+        )  # fmt: skip
+
     @torch.no_grad()
     def forward(
         self,
@@ -557,10 +702,12 @@ class BaseWrapper:
         max_images: int = 150,
         use_ba: bool = False,
         save_depth: bool = True,
-        save: bool = True,
+        save: bool | str = True,
         conf_thres_value: float | None = None,
         max_points_for_colmap: int = 100_000,
         build_ff_data: bool = True,
+        intrinsics: dict | None = None,
+        prefetch_sizes: tuple[int, ...] = (),
         **unused,
     ):
         """Run the model on a folder of images; write its cameras and depths.
@@ -572,12 +719,20 @@ class BaseWrapper:
             max_images: At most this many images, a random subset (-1: all).
             use_ba: Not supported by the feed-forward path; must stay False.
             save_depth: Write ``depths.pth`` (only when ``save``).
-            save: Write the files; ``False`` returns the objects only.
+            save: Write the files; ``False`` returns the objects only;
+                ``"async"`` returns cameras + depths immediately and exposes a
+                zero-GPU writer callable on ``self.last_writer``.
             conf_thres_value: Confidence threshold of the 3D points
                 (:meth:`_conf_mask`); ``CONF_THRES`` by default.
             max_points_for_colmap: Cap on the 3D points written.
             build_ff_data: Build EPO's in-memory input (its image decode runs
                 under the network); ``ff_data`` is ``None`` otherwise.
+            intrinsics: The known ``3x3`` calibration of every image, in its
+                own pixels, by relative image path: the poses and depth are
+                then solved again for it (:meth:`_fit_calibration`).
+            prefetch_sizes: Optional ``(working_size, *also_sizes)`` resized
+                from the same decode on background CPU threads (exposed on
+                ``self.last_preloaded``).
             **unused: Bundle-adjustment options of other drivers, ignored.
 
         Returns:
@@ -593,12 +748,30 @@ class BaseWrapper:
                 f"{type(self).__name__} has no bundle-adjustment path; use use_ba=False"
             )
         t_total = time.time()
+        self.last_preloaded = self.last_writer = None
         image_paths = self._sample_images(self._find_images(images_path), max_images)
         base_image_paths = [os.path.relpath(p, images_path) for p in image_paths]
         print(f"Loading {len(image_paths)} images...")
-        t0 = time.time()
-        images, coords, canvas, _ = self._load_inputs(image_paths)
-        timings = {"load_and_preprocess": time.time() - t0}
+        preloader = None
+        if prefetch_sizes:
+            from epo.helpers.load import ImagePreloader
+
+            workers = max(1, min(8, (os.cpu_count() or 2) // 2))
+            preloader = ImagePreloader(
+                images_path, prefetch_sizes[0], prefetch_sizes[1:], max_workers=workers
+            )
+            self._on_decode = preloader.submit
+        try:
+            t0 = time.time()
+            images, coords, canvas, _ = self._load_inputs(image_paths)
+            timings = {"load_and_preprocess": time.time() - t0}
+        except Exception:
+            if preloader is not None:
+                preloader.close()
+            raise
+        finally:
+            self._on_decode = None
+        self.last_preloaded = preloader
 
         # EPO's sharp images depend on the geometry only: decode them under
         # the network.
@@ -611,23 +784,54 @@ class BaseWrapper:
 
         from epo.wrapper.sparse_attention import frames
 
-        t0 = time.time()
-        with frames(len(images)):
-            preds = self._run_model(images)
-        timings["run_model"] = time.time() - t0
+        try:
+            t0 = time.time()
+            with frames(len(images)):
+                preds = self._run_model(images)
+            timings["run_model"] = time.time() - t0
+        except Exception:
+            if preloader is not None:
+                preloader.close()
+            raise
         preds["coords"], preds["canvas_hw"] = coords, tuple(canvas)
+        preds["centred"] = self.CENTRED_PRINCIPAL_POINT and intrinsics is None
+        if intrinsics is not None:
+            self._fit_calibration(preds, intrinsics, base_image_paths)
 
         t0 = time.time()
         conf_thres = self.CONF_THRES if conf_thres_value is None else conf_thres_value
+        depths = self._framed_depths(
+            preds["depth_map"], preds["depth_conf"], coords, canvas, base_image_paths
+        )
+        if save == "async":
+            reconstruction = self._cameras_reconstruction(
+                preds, base_image_paths, coords, canvas
+            )
+            self.last_writer = self._make_async_writer(
+                base_image_paths, preds, images, canvas, conf_thres,
+                max_points_for_colmap, depths, output_path, save_depth, timings,
+            )  # fmt: skip
+            timings["reconstruction"] = time.time() - t0
+            ff_data = (
+                self._build_ff_data(
+                    preds, base_image_paths, image_paths, prefetched=ff_prefetch
+                )
+                if build_ff_data
+                else None
+            )
+            del images
+            torch.cuda.empty_cache()
+            timings["total"] = time.time() - t_total
+            print(", ".join(f"{k} {v:.2f} s" for k, v in timings.items()))
+            self.last_timings = timings
+            return ff_data, reconstruction, depths
+
         reconstruction = self._reconstruct(
             {**preds, "images": images, "rgb_size": tuple(canvas)},
             conf_thres,
             max_points_for_colmap,
         )
         timings["reconstruction"] = time.time() - t0
-        depths = self._framed_depths(
-            preds["depth_map"], preds["depth_conf"], coords, canvas, base_image_paths
-        )
         ff_data = None
         if build_ff_data:
             t0 = time.time()
@@ -639,7 +843,9 @@ class BaseWrapper:
         torch.cuda.empty_cache()
 
         if reconstruction is not None:
-            self._framed_reconstruction(reconstruction, base_image_paths, coords)
+            self._framed_reconstruction(
+                reconstruction, base_image_paths, coords, preds["centred"]
+            )
             if save:
                 os.makedirs(output_path, exist_ok=True)
                 self._write_model(reconstruction, output_path)
@@ -751,22 +957,72 @@ class BaseWrapper:
         sizes = image_file_sizes(image_paths)
         framing, canvas, fits = self._input_geometry(sizes)
         device = self.device if device is None else device
-        images, coords = load_frames(image_paths, canvas, fits, device=device)
+        images, coords = load_frames(
+            image_paths,
+            canvas,
+            fits,
+            device=device,
+            on_decode=getattr(self, "_on_decode", None),
+        )
         print(f"Input: {framing}, {canvas[1]}x{canvas[0]}")
         return images, coords, canvas, framing
 
-    def _camera_to_original(self, params: np.ndarray, coords: np.ndarray) -> np.ndarray:
+    def _fit_calibration(self, preds, intrinsics, base_image_paths):
+        """Solve ``preds`` again for the images' known calibration, in place.
+
+        See :func:`epo.helpers.calibration.fit_to_calibration`; ``intrinsics``
+        as in :meth:`forward`, moved here to the canvas the network saw.
+        Assumes zero-skew, undistorted ``K`` and runs in FP64 on ``self.device``
+        (~1 GB GPU memory for 150 images at 512x512).
+        """
+        from epo.helpers.calibration import fit_to_calibration
+
+        x1, y1, x2, y2, w, h = np.asarray(preds["coords"], dtype=np.float64).T
+        K = np.stack([np.asarray(intrinsics[n], float) for n in base_image_paths])
+        K[:, 0] *= ((x2 - x1) / w)[:, None]
+        K[:, 1] *= ((y2 - y1) / h)[:, None]
+        K[:, 0, 2] += x1
+        K[:, 1, 2] += y1
+        d = np.asarray(preds["depth_map"])
+        depth = d.squeeze(tuple(i for i in range(1, d.ndim) if d.shape[i] == 1))
+        to_map = np.ones((1, 3, 1))
+        to_map[0, :2, 0] = np.array(depth.shape[-2:])[::-1] / preds["canvas_hw"][::-1]
+        ys = (np.arange(depth.shape[-2]) + 0.5) / to_map[0, 1, 0]
+        xs = (np.arange(depth.shape[-1]) + 0.5) / to_map[0, 0, 0]
+        box = ((ys >= y1[:, None]) & (ys <= y2[:, None]))[:, :, None] & (
+            (xs >= x1[:, None]) & (xs <= x2[:, None])
+        )[:, None, :]
+        args = (
+            np.where(box, depth, depth.dtype.type(np.nan)),
+            preds["intrinsic"] * to_map,
+            np.asarray(preds["extrinsic"])[:, :3],
+            K * to_map,
+        )
+        depth, poses = fit_to_calibration(
+            *(torch.from_numpy(np.asarray(x)).to(self.device) for x in args)
+        )
+        depth_np, conf = depth.cpu().numpy(), preds.get("depth_conf")
+        preds.update(depth_map=depth_np, extrinsic=poses.cpu().numpy(), intrinsic=K)
+        if conf is not None:
+            conf = np.asarray(conf)
+            ok = np.isfinite(depth_np).reshape(conf.shape)
+            preds["depth_conf"] = np.where(ok, conf, conf.dtype.type(0))
+
+    def _camera_to_original(
+        self, params: np.ndarray, coords: np.ndarray, centred: bool | None = None
+    ) -> np.ndarray:
         """PINHOLE ``[fx, fy, cx, cy]`` from canvas pixels to the original image.
 
         ``coords`` is the image's :func:`epo.helpers.load.frame_image` row:
         the original spans ``[x1, x2] x [y1, y2]`` of the canvas, so each axis
         scales by ``w / (x2 - x1)`` (``h / (y2 - y1)``) after shifting by the
-        box's corner. Pad, stretch and crop are the same map. With
-        ``CENTRED_PRINCIPAL_POINT`` the principal point is the image centre.
+        box's corner. Pad, stretch and crop are the same map. With ``centred``
+        (``CENTRED_PRINCIPAL_POINT`` by default) the principal point is the
+        image centre.
         """
         x1, y1, x2, y2, w, h = (float(v) for v in coords)
         fx, fy, cx, cy = np.asarray(params, dtype=np.float64)
-        if self.CENTRED_PRINCIPAL_POINT:
+        if self.CENTRED_PRINCIPAL_POINT if centred is None else centred:
             cx, cy = w / 2.0, h / 2.0
         else:
             cx, cy = (cx - x1) * w / (x2 - x1), (cy - y1) * h / (y2 - y1)
@@ -781,14 +1037,16 @@ class BaseWrapper:
         x1, y1, x2, y2 = (float(v) for v in coords[:4])
         return int(y2 - y1 + 1e-6), int(x2 - x1 + 1e-6)
 
-    def _framed_reconstruction(self, reconstruction, base_image_paths, coords):
+    def _framed_reconstruction(
+        self, reconstruction, base_image_paths, coords, centred=None
+    ):
         """Cameras of a framed input back at the original images; renamed."""
         for image_id in reconstruction.images:
             pyimage = reconstruction.images[image_id]
             pycamera = reconstruction.cameras[pyimage.camera_id]
             pyimage.name = base_image_paths[image_id - 1]
             row = coords[image_id - 1]
-            pycamera.params = self._camera_to_original(pycamera.params, row)
+            pycamera.params = self._camera_to_original(pycamera.params, row, centred)
             pycamera.width, pycamera.height = int(row[4]), int(row[5])
         return reconstruction
 
@@ -848,7 +1106,7 @@ class BaseWrapper:
             kx, ky = new_w / (x2 - x1), new_h / (y2 - y1)
             intr[0, 0], intr[0, 2] = intr[0, 0] * kx, (intr[0, 2] - x1) * kx
             intr[1, 1], intr[1, 2] = intr[1, 1] * ky, (intr[1, 2] - y1) * ky
-            if self.CENTRED_PRINCIPAL_POINT:
+            if preds.get("centred", self.CENTRED_PRINCIPAL_POINT):
                 intr[0, 2], intr[1, 2] = new_w / 2.0, new_h / 2.0
             entry = {
                 "key": key,
@@ -1214,9 +1472,12 @@ class BaseWrapper:
             max_points_for_colmap: Cap on the points kept across all images.
 
         Returns:
-            The ``pycolmap.Reconstruction``, in processed-pixel space.
+            The ``pycolmap.Reconstruction`` in processed-pixel space, or
+            ``None`` when no pixel passes :meth:`_conf_mask`.
         """
         conf_mask = self._conf_mask(preds, conf_thres)
+        if not conf_mask.any():
+            return None
         conf_mask = self._randomly_limit_trues(conf_mask, max_points_for_colmap)
         height, width = conf_mask.shape[-2:]
 

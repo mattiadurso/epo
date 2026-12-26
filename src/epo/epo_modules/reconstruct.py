@@ -38,6 +38,7 @@ class ReconstructModule:
         gt_path: str | None = None,
         save_depth: bool = False,
         depth_refit: str = "none",
+        fill_depth: bool = False,
     ):
         """Export the optimized reconstruction (and optionally depth maps) to COLMAP format.
 
@@ -67,9 +68,15 @@ class ReconstructModule:
                 input's dense depth maps, refit onto the refined edge depths
                 with one robust affine per image. ``"field"``: the same with
                 a smooth, image-guided scale field
-                (:mod:`lm_helpers.depth_refit`). The dense modes also write
-                ``"edges"``, a boolean map of the edge pixels. Only the depth
+                (:mod:`lm_helpers.depth_refit`). Both dense modes leave
+                invalid and low-confidence pixels at 0 unless ``fill_depth``
+                is True; they also write ``"edges"`` (a boolean map of the
+                edge pixels) and, when present in the input, ``"confidence"``,
+                which tells which pixels the network trusted. Only the depth
                 file depends on it.
+            fill_depth: If True (dense ``depth_refit`` only), fill missing and
+                low-confidence pixels from their surroundings so every pixel
+                has a depth; False (default) leaves them 0.
 
         After a solve, ``pairs.json`` lists the image-name pairs it used
         (``[[name_a, name_b], ...]``, :meth:`_solved_pairs`).
@@ -77,8 +84,9 @@ class ReconstructModule:
         Raises:
             ValueError: If ``output_path`` would delete an input folder or
                 ``gt_path``, if ``gt_path`` comes with ``save_depth``, if
-                ``depth_refit`` is unknown, or if it is not ``"none"`` while
-                ``save_depth`` is False.
+                ``depth_refit`` is unknown, if it is not ``"none"`` while
+                ``save_depth`` is False, or if ``fill_depth`` is True while
+                ``depth_refit`` is ``"none"``.
         """
         if gt_path is not None and save_depth:
             raise ValueError(
@@ -86,6 +94,8 @@ class ReconstructModule:
                 "ground truth's frame and units, the depth maps would stay in the "
                 "model's own; export the depths without gt_path"
             )
+        if fill_depth and depth_refit == "none":
+            raise ValueError("fill_depth=True needs a dense depth_refit")
         if depth_refit != "none":  # checked before the output folder is cleared
             from epo.lm_helpers.depth_refit import MODES  # noqa: PLC0415
 
@@ -100,7 +110,7 @@ class ReconstructModule:
         out_real = os.path.realpath(output_path)
         inputs = (self.reconstruction_path, self.images_path, self.depths_path)
         for src in (*inputs, gt_path):
-            if src is None:
+            if not isinstance(src, str | os.PathLike):
                 continue
             src_real = os.path.realpath(src)
             if os.path.isfile(src_real):
@@ -158,7 +168,8 @@ class ReconstructModule:
             if self.verbose:
                 logger.info("Saving refit depth maps (%s)...", depth_refit)
             torch.save(
-                self._dense_export(depth_refit), os.path.join(output_path, "depths.pth")
+                self._dense_export(depth_refit, fill=fill_depth),
+                os.path.join(output_path, "depths.pth"),
             )
         elif save_depth:
             if self.verbose:
@@ -299,13 +310,13 @@ class ReconstructModule:
             out[Path(name).with_suffix("").as_posix()] = {"depth": depth}
         return out
 
-    def _dense_export(self, mode):
+    def _dense_export(self, mode, fill=False):
         """``depths.pth`` entries of a dense ``depth_refit``: the refit maps
         (``"depth"``), the pixels the edge depths land on (``"edges"``) and the
         3DFM's depth confidence (``"confidence"``, when the input has one).
         """
         confidence = self._export_confidence()
-        out = self._dense_refit(mode, confidence)
+        out = self._dense_refit(mode, confidence, fill=fill)
         for stem, entry in self._edge_depths().items():
             out[stem]["edges"] = entry["depth"] > 0
         for name, conf in confidence.items():
@@ -315,21 +326,35 @@ class ReconstructModule:
             )
         return out
 
-    @torch.no_grad()
-    def _dense_refit(self, mode, confidence=None):
-        """``depths.pth`` entries of ``to_colmap(depth_refit=mode)``.
+    def _refit_edge_keep(self, keep, min_edges):
+        """Per-image edge mask for :meth:`_dense_refit`."""
+        state = getattr(self, "_refit_state", None)
+        if state is None:
+            return keep
+        from epo.lm_helpers.visibility import refit_edge_mask  # noqa: PLC0415
 
-        The input's dense depth maps on the working grid, refit onto the
-        refined edge depths (:func:`lm_helpers.depth_refit.refit_depth_maps`),
-        0 where the input has no depth or a confidence below the floor.
-        ``confidence``: :meth:`_export_confidence`'s maps, read when None.
+        mask = refit_edge_mask(self, self.lm_params, state)
+        if mask is None:
+            return keep
+        sel = keep & mask.to(keep.device)
+        return torch.where((sel.sum(dim=1) >= min_edges)[:, None], sel, keep)
+
+    @torch.no_grad()
+    def _dense_refit(self, mode, confidence=None, fill=False):
+        """``depths.pth`` entries of ``to_colmap(depth_refit=mode, fill_depth=fill)``.
+
+        Refits the dense depth maps (:func:`lm_helpers.depth_refit.refit_depth_maps`):
+        0 where invalid or below the confidence floor by default, or every pixel
+        filled when ``fill`` is True. ``confidence``: read when None.
         """
-        from epo.lm_helpers.depth_refit import CONF, refit_depth_maps  # noqa: PLC0415
+        from epo.lm_helpers.depth_refit import CONF, MIN_EDGES, refit_depth_maps
 
         if confidence is None:
             confidence = self._export_confidence()
         edges = self.edges_padded.get_parameters(None)
-        keep = self.pad_masks.get_parameters(None).bool()
+        keep = self._refit_edge_keep(
+            self.pad_masks.get_parameters(None).bool(), MIN_EDGES
+        )
         refined = self.sampled_depth.get_parameters(None)
         names, items = list(self.image_id_map), []
         for name in names:
@@ -344,7 +369,7 @@ class ReconstructModule:
                     "image": self.images[name]["image"],
                 }
             )
-        maps = refit_depth_maps(items, mode)
+        maps = refit_depth_maps(items, mode, fill=fill)
         empty = sum(not m.any() for m in maps)
         if empty:
             logger.warning(

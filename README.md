@@ -143,6 +143,8 @@ Mean pose AUC on scenes of up to 150 images and end-to-end runtime in seconds (o
   </tbody>
 </table>
 
+Note: `main` includes post-paper improvements (faster runtime, higher accuracy, Texture-Poor support, and coarse-to-fine featuremetric refinement enabled by default in `epo_offline.py`).
+
 Full paper results across all baselines, six 3DFMs, dense depth, novel view synthesis, sparse views, online SLAM, visual relocalization, ablations, and large-scale scenes are in [RESULTS.md](RESULTS.md).
 
 ## Installation
@@ -186,16 +188,19 @@ Each wrapper also runs alone, writing a COLMAP model and `depths.pth`: `python -
 ```bash
 python epo_offline.py --images_path bicycle/images --output_path out/bicycle \
     [--model vggt_omega_416] [--version 1|2] [--gt_path <colmap_gt>] \
-    [--model_output <dir>] [--max_images N] [--3dgsfy]
+    [--model_output <dir>] [--max_images N] [--skip-feature-stage] \
+    [--calibration <path>] [--3dgsfy]
 ```
 
-Runs a 3DFM on the images (`--model`, any name of the table above, default `vggt_omega_416`), then refines its output: `--version 2` (default) runs EPO Revisited, `--version 1` the ECCV 2026 EPO. Writes `sparse_<model>` and `sparse_epo` (COLMAP) under `--output_path`. `sparse_epo/depths.pth` holds per image the dense depth (`"depth"`, the 3DFM's depth refit onto the refined edges), a boolean mask of the edge pixels (`"edges"`) and the 3DFM's depth confidence (`"confidence"`). `sparse_epo/pairs.json` lists the image pairs the optimization used, by name (`[[name_a, name_b], ...]`). Images may be grouped in one folder per camera (`images/1/`, `images/2/`, ...); all must have one size, with an aspect ratio between 1:2 and 2:1.
+Runs a 3DFM on the images (`--model`, any name of the table above, default `vggt_omega_416`), then refines its output: `--version 2` (default) runs EPO Revisited, `--version 1` the ECCV 2026 EPO. Writes `sparse_<model>` and `sparse_epo` (COLMAP) under `--output_path`. `sparse_epo/depths.pth` holds per image the 3DFM's dense depth refit in `"field"` mode onto the refined edges (`"depth"` — `--version 2` fills missing and low-confidence pixels via `to_colmap(..., fill_depth=True)` so every pixel has a depth, while `--version 1` leaves them 0), a boolean mask of the edge pixels (`"edges"`) and the 3DFM's depth confidence (`"confidence"`), which tells observed and filled pixels apart. `sparse_epo/pairs.json` lists the image pairs the optimization used, by name (`[[name_a, name_b], ...]`). Images may be grouped in one folder per camera (`images/1/`, `images/2/`, ...); all must have one size, with an aspect ratio between 1:2 and 2:1.
 
 A scene with more images than one VGGT-Omega pass fits in 95 % of the GPU's memory (about 380 on a 24 GB card) switches to the large-scene pipeline: chunks of similar images, each run through VGGT-Omega and EPO Revisited, merged by motion averaging, then a window of EPO Revisited rolled over the merged map. With `--version 1` or another model, a random subset of that many images is taken instead.
 
 - `--gt_path` prints the pose AUC (needs `pip install -e ".[benchmark]"`).
 - `--model_output` reuses a previous run's 3DFM output.
 - `--max_images N` takes a random subset of N images.
+- `--skip-feature-stage` disables the coarse-to-fine featuremetric stage, which runs by default on single-pass `--version 2` scenes (the first run downloads VGG-16 ImageNet weights once).
+- `--calibration <path>` fixes known camera intrinsics (and radial distortion when provided in COLMAP) from a COLMAP model directory or JSON file (shared 3x3 `K` or `{image: 3x3 K}`); supported on single-pass `--version 2` scenes only.
 - `--3dgsfy` adds 3D Gaussians (`splat_epo/gaussians.ply`) with [ReSplat](https://github.com/cvg/resplat); its first run builds ReSplat's CUDA extensions once ([scripts/install_resplat.sh](scripts/install_resplat.sh)).
 
 ### Online reconstruction
@@ -222,15 +227,26 @@ The map is a posed COLMAP model; `--query_path` gives the queries' cameras. [ben
 EPO Revisited (`EPOLM`) refines any reconstruction laid out as `scene/images/` plus `scene/sparse/` (a COLMAP model and `depths.pth`, a `torch.save`d dict `{image_stem: {"depth": (H, W), "confidence": (H, W), optional}}`):
 
 ```python
-from epo import EPOLM
+from epo import EPOLM, SolverConfig
+from epo.epolm import EDGE_GATE
 
-epo = EPOLM(reconstruction_path="scene/sparse", images_path="scene/images",
-            depths_path="scene/sparse/depths.pth")
-epo()                                   # epo(feature_stage=True) for +feat
-epo.to_colmap("out/sparse_epo", save_points=True)
+epo = EPOLM(
+    reconstruction_path="scene/sparse",
+    images_path="scene/images",
+    depths_path="scene/sparse/depths.pth",
+    edge_gate={**EDGE_GATE, "fine_step": True},
+)
+epo(SolverConfig.offline(), feature_stage={"levels": (0.25, 0.5)})
+epo.to_colmap(
+    "out/sparse_epo",
+    save_points=True,
+    save_depth=True,
+    depth_refit="field",
+    fill_depth=True,
+)
 ```
 
-`EPOLM.from_ff(ff_data)` takes a model's output already in memory, as every wrapper's `forward()` returns it. A few demo scenes, processed with VGGT, are [here](https://cloud.tugraz.at/index.php/s/dNfD96WNJ64kZCS).
+`EPOLM.forward()` takes a `SolverConfig` (default `SolverConfig()`, or presets such as `SolverConfig.offline()`) instead of flat solver keyword arguments; omit `feature_stage=...` to run edge refinement only. `EPOLM.from_ff(ff_data)` takes a model's output already in memory, as every wrapper's `forward()` returns it. A few demo scenes, processed with VGGT, are [here](https://cloud.tugraz.at/index.php/s/dNfD96WNJ64kZCS).
 
 ## Layout
 

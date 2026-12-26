@@ -1,12 +1,12 @@
 """Analytic LM Jacobian of ``epo.epolm`` vs autograd through the torch reference path.
 
-Synthetic CPU/float64 problem: random poses, two cameras, per-image depth
+Synthetic CPU/float64 problem: random poses, two cameras, per-pixel depth
 correction, a random distance field. The gradient assembled by
 ``lm_system`` (``g = sum w r J``) must match ``d cost / d delta`` obtained by
 autograd through ``unproject_2D_to_world`` -> ``project_and_sample_logic``
 -> ``compute_chunk_loss_logic`` (the same chain ``EPO.forward`` runs on the
 ``torch`` backend), block by block: source/target rotation and translation,
-both focal scales and the source ``(a, b)``.
+both focal scales and the per-edge depth scales.
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def _skew(v):
 
 
 def _make_problem(
-    seed=0, n_img=4, n_pts=96, canvas=40, per_pixel=False, p_pair=1.0, rows_kw=None,
+    seed=0, n_img=4, n_pts=96, canvas=40, per_pixel=True, p_pair=1.0, rows_kw=None,
     aspect=None,
 ):  # fmt: skip
     """Random problem; ``p_pair < 1`` keeps each pair with that probability.
@@ -58,6 +58,7 @@ def _make_problem(
     ``aspect``: per-camera ``f_y / f_x`` (``geo["aspect"]``); ``None`` leaves
     it out (square pixels).
     """
+    del per_pixel
     g = torch.Generator().manual_seed(seed)
 
     def rnd(*shape):
@@ -71,11 +72,8 @@ def _make_problem(
         "q": rotmat_to_quat(R0),
         "t": 0.2 * randn(n_img, 3),
         "alpha": torch.tensor([0.02, -0.03], dtype=DT),
+        "a": 0.05 * randn(n_img, n_pts),
     }
-    if per_pixel:
-        base["a"] = 0.05 * randn(n_img, n_pts)
-    else:
-        base["ab"] = 0.05 * randn(n_img, 2)
     hw = torch.full((n_img, 2), canvas, dtype=torch.int32)
     hw[-1, 0] = canvas - 4  # one shorter image on the padded canvas
     geo = {
@@ -116,12 +114,8 @@ def _reference(delta, base, geo, rows, num_pairs):
     t = (Rd @ base["t"][..., None])[..., 0] + dpose[:, 3:]
     alpha = base["alpha"] + delta[6 * N : 6 * N + C]
     k1 = base["k1"] + delta[6 * N + C : 6 * N + 2 * C] if "k1" in base else None
-    if "a" in base:  # per-pixel scale
-        a = base["a"] + delta[6 * N + 5 * C :].reshape(base["a"].shape)
-        ab = (a, torch.zeros_like(a))
-    else:
-        ab = base["ab"] + delta[6 * N + 5 * C :].reshape(N, 2)
-        ab = (ab[:, 0:1], ab[:, 1:2])
+    a = base["a"] + delta[6 * N + 5 * C :].reshape(base["a"].shape)
+    ab = (a, torch.zeros_like(a))
     P = torch.eye(4, dtype=DT).repeat(N, 1, 1)
     P[:, :3, :3] = R
     P[:, :3, 3] = t
@@ -177,12 +171,13 @@ def test_quaternion_helpers():
 def test_cost_and_residuals_match_reference():
     """``lm_system`` cost equals the torch-backend EPO loss at the same point."""
     base, geo, rows, num_pairs = _make_problem()
-    n_params = 8 * base["q"].shape[0] + 5 * base["alpha"].shape[0]
+    N, C = base["q"].shape[0], base["alpha"].shape[0]
+    n_c = 6 * N + 5 * C
     cost, _, _, _ = lm_system(
         base,
         geo,
         rows,
-        n_params,
+        n_c,
         num_pairs,
         need_jac=False,
         clamp_max=CLAMP,
@@ -190,7 +185,7 @@ def test_cost_and_residuals_match_reference():
         min_depth=MIN_DEPTH,
     )
     ref_cost, _, _ = _reference(
-        torch.zeros(n_params, dtype=DT), base, geo, rows, num_pairs
+        torch.zeros(n_c + base["a"].numel(), dtype=DT), base, geo, rows, num_pairs
     )
     assert torch.allclose(cost, ref_cost.double(), rtol=1e-9, atol=1e-12), (
         cost,
@@ -202,19 +197,19 @@ def test_gradient_matches_autograd():
     """``g = sum w r J`` matches autograd of the reference loss, block by block."""
     base, geo, rows, num_pairs = _make_problem()
     N, C = base["q"].shape[0], base["alpha"].shape[0]
-    n_params = 8 * N + 5 * C
-    _, _, g, _ = lm_system(
+    n_c = 6 * N + 5 * C
+    _, _, g, land = lm_system(
         base,
         geo,
         rows,
-        n_params,
+        n_c,
         num_pairs,
         need_jac=True,
         clamp_max=CLAMP,
         huber_delta=DELTA,
         min_depth=MIN_DEPTH,
     )
-    delta = torch.zeros(n_params, dtype=DT, requires_grad=True)
+    delta = torch.zeros(n_c + base["a"].numel(), dtype=DT, requires_grad=True)
     ref_cost, _, valid = _reference(delta, base, geo, rows, num_pairs)
     assert valid.float().mean() > 0.3, "too few valid residuals for a meaningful check"
     (g_ref,) = torch.autograd.grad(ref_cost, delta)
@@ -222,11 +217,12 @@ def test_gradient_matches_autograd():
     blocks = {
         "pose": slice(0, 6 * N),
         "alpha": slice(6 * N, 6 * N + C),
-        "ab": slice(6 * N + 5 * C, n_params),
     }
     for name, sl in blocks.items():
         err = (g[sl] - g_ref[sl]).abs().max() / scale
         assert err < 1e-8, f"{name}: rel err {err:.2e}"
+    err_a = (land["g"].reshape(-1) - g_ref[n_c:]).abs().max() / scale
+    assert err_a < 1e-8, f"a: rel err {err_a:.2e}"
     # Per local column family inside the pose block (rotation vs translation).
     pose = (g[: 6 * N] - g_ref[: 6 * N]).reshape(N, 6).abs() / scale
     assert pose[:, :3].max() < 1e-8, "rotation block"
@@ -236,12 +232,12 @@ def test_gradient_matches_autograd():
 def test_gauss_newton_hessian_is_psd_and_symmetric():
     """``H = sum w J J^T`` is symmetric PSD (float64, before any damping)."""
     base, geo, rows, num_pairs = _make_problem(seed=3)
-    n_params = 8 * base["q"].shape[0] + 5 * base["alpha"].shape[0]
+    n_c = 6 * base["q"].shape[0] + 5 * base["alpha"].shape[0]
     _, H, _, _ = lm_system(
         base,
         geo,
         rows,
-        n_params,
+        n_c,
         num_pairs,
         need_jac=True,
         clamp_max=CLAMP,
@@ -417,7 +413,7 @@ def test_pixel_camera_system_without_landmarks():
     assert torch.allclose(g, g2, atol=1e-12)
 
 
-def _distorted(per_pixel, seed=8):
+def _distorted(per_pixel=True, seed=8):
     """A problem with non-zero radial distortion on both cameras."""
     base, geo, rows, num_pairs = _make_problem(seed=seed, per_pixel=per_pixel)
     base["k1"] = torch.tensor([0.08, -0.05], dtype=DT)
@@ -439,9 +435,8 @@ def _lm_cost(delta, base, geo, rows, num_pairs):
         p["k2"] = base["k2"] + delta[6 * N + 2 * C : 6 * N + 3 * C]
     if "c" in base:  # principal point (cx | cy blocks)
         p["c"] = base["c"] + delta[6 * N + 3 * C : 6 * N + 5 * C].view(2, C).T
-    key = "a" if "a" in base else "ab"
-    p[key] = base[key] + delta[6 * N + 5 * C :].reshape(base[key].shape)
-    n = 6 * N + 5 * C + (0 if key == "a" else 2 * N)
+    n = 6 * N + 5 * C
+    p["a"] = base["a"] + delta[n:].reshape(base["a"].shape)
     return lm_system(
         p, geo, rows, n, num_pairs, need_jac=False,
         clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
@@ -449,55 +444,43 @@ def _lm_cost(delta, base, geo, rows, num_pairs):
 
 
 def test_distortion_gradient_matches_autograd():
-    """With ``k1 != 0`` the analytic gradient (incl. both k1 columns and, per
-    pixel, the landmark terms) matches autograd of the distorted cost."""
-    for per_pixel in (False, True):
-        base, geo, rows, num_pairs = _distorted(per_pixel)
-        N, C = base["q"].shape[0], base["alpha"].shape[0]
-        n_c = 6 * N + 5 * C
-        n = n_c if per_pixel else n_c + 2 * N
-        _, _, g, land = lm_system(
-            base, geo, rows, n, num_pairs, need_jac=True,
-            clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
-        )  # fmt: skip
-        n_d = base["a"].numel() if per_pixel else 2 * N
-        delta = torch.zeros(n_c + n_d, dtype=DT, requires_grad=True)
-        (g_ref,) = torch.autograd.grad(
-            _lm_cost(delta, base, geo, rows, num_pairs), delta
-        )
-        scale = g_ref.abs().max()
-        k1 = slice(6 * N + C, 6 * N + 2 * C)
-        assert g_ref[k1].abs().max() > 1e-3 * scale, "degenerate: k1 has no gradient"
-        err_c = (g[:n_c] - g_ref[:n_c]).abs().max() / scale
-        assert err_c < 1e-8, f"cameras ({per_pixel})"
-        g_d = land["g"].reshape(-1) if per_pixel else g[n_c:]
-        assert (g_d - g_ref[n_c:]).abs().max() / scale < 1e-8, f"depth ({per_pixel})"
+    """With ``k1 != 0`` the analytic gradient (incl. both k1 columns and the
+    landmark terms) matches autograd of the distorted cost."""
+    base, geo, rows, num_pairs = _distorted()
+    N, C = base["q"].shape[0], base["alpha"].shape[0]
+    n_c = 6 * N + 5 * C
+    _, _, g, land = lm_system(
+        base, geo, rows, n_c, num_pairs, need_jac=True,
+        clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
+    )  # fmt: skip
+    delta = torch.zeros(n_c + base["a"].numel(), dtype=DT, requires_grad=True)
+    (g_ref,) = torch.autograd.grad(_lm_cost(delta, base, geo, rows, num_pairs), delta)
+    scale = g_ref.abs().max()
+    k1 = slice(6 * N + C, 6 * N + 2 * C)
+    assert g_ref[k1].abs().max() > 1e-3 * scale, "degenerate: k1 has no gradient"
+    err_c = (g[:n_c] - g_ref[:n_c]).abs().max() / scale
+    assert err_c < 1e-8, "cameras"
+    assert (land["g"].reshape(-1) - g_ref[n_c:]).abs().max() / scale < 1e-8, "depth"
 
 
 def test_k2_gradient_matches_autograd():
     """With a fixed second radial term ``k2`` the analytic gradient (both k1
     columns, focal scales, poses and depth) matches autograd."""
-    for per_pixel in (False, True):
-        base, geo, rows, num_pairs = _distorted(per_pixel, seed=9)
-        base["k2"] = torch.tensor([-0.08, 0.05], dtype=DT)
-        N, C = base["q"].shape[0], base["alpha"].shape[0]
-        n_c = 6 * N + 5 * C
-        n = n_c if per_pixel else n_c + 2 * N
-        _, _, g, land = lm_system(
-            base, geo, rows, n, num_pairs, need_jac=True,
-            clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
-        )  # fmt: skip
-        n_d = base["a"].numel() if per_pixel else 2 * N
-        delta = torch.zeros(n_c + n_d, dtype=DT, requires_grad=True)
-        (g_ref,) = torch.autograd.grad(
-            _lm_cost(delta, base, geo, rows, num_pairs), delta
-        )
-        scale = g_ref.abs().max()
-        b = 6 * N + 2 * C  # base layout: k2 is not a column here (held fixed)
-        err_c = (g[:b] - g_ref[:b]).abs().max() / scale
-        assert err_c < 1e-8, f"cameras ({per_pixel})"
-        g_d = land["g"].reshape(-1) if per_pixel else g[n_c:]
-        assert (g_d - g_ref[n_c:]).abs().max() / scale < 1e-8, f"depth ({per_pixel})"
+    base, geo, rows, num_pairs = _distorted(seed=9)
+    base["k2"] = torch.tensor([-0.08, 0.05], dtype=DT)
+    N, C = base["q"].shape[0], base["alpha"].shape[0]
+    n_c = 6 * N + 5 * C
+    _, _, g, land = lm_system(
+        base, geo, rows, n_c, num_pairs, need_jac=True,
+        clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
+    )  # fmt: skip
+    delta = torch.zeros(n_c + base["a"].numel(), dtype=DT, requires_grad=True)
+    (g_ref,) = torch.autograd.grad(_lm_cost(delta, base, geo, rows, num_pairs), delta)
+    scale = g_ref.abs().max()
+    b = 6 * N + 2 * C  # base layout: k2 is not a column here (held fixed)
+    err_c = (g[:b] - g_ref[:b]).abs().max() / scale
+    assert err_c < 1e-8, "cameras"
+    assert (land["g"].reshape(-1) - g_ref[n_c:]).abs().max() / scale < 1e-8, "depth"
 
 
 def test_undistort_k2_inverts_distortion():
@@ -595,7 +578,7 @@ def test_zero_distortion_is_the_pinhole_model():
     assert torch.equal(c0, c1) and torch.equal(H0, H1) and torch.equal(g0, g1)
 
 
-def _extended(per_pixel, seed=10, **kw):
+def _extended(per_pixel=True, seed=10, **kw):
     """Distorted problem in the extended layout: k2 and principal point too."""
     base, geo, rows, num_pairs = _make_problem(
         seed=seed, per_pixel=per_pixel, rows_kw={"ext": True}, **kw
@@ -612,28 +595,22 @@ def test_extended_gradient_matches_autograd():
     """Extended layout: the analytic gradient of every camera column (incl.
     k2 and the principal point of source and target) and of the depth
     matches autograd."""
-    for per_pixel in (False, True):
-        base, geo, rows, num_pairs = _extended(per_pixel)
-        N, C = base["q"].shape[0], base["alpha"].shape[0]
-        n_c = 6 * N + 5 * C
-        n = n_c if per_pixel else n_c + 2 * N
-        _, _, g, land = lm_system(
-            base, geo, rows, n, num_pairs, need_jac=True,
-            clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
-        )  # fmt: skip
-        n_d = base["a"].numel() if per_pixel else 2 * N
-        delta = torch.zeros(n_c + n_d, dtype=DT, requires_grad=True)
-        (g_ref,) = torch.autograd.grad(
-            _lm_cost(delta, base, geo, rows, num_pairs), delta
-        )
-        scale = g_ref.abs().max()
-        for j, name in enumerate(("k2", "cx", "cy")):
-            sl = slice(6 * N + (2 + j) * C, 6 * N + (3 + j) * C)
-            assert g_ref[sl].abs().max() > 1e-4 * scale, f"degenerate: {name}"
-        err_c = (g[:n_c] - g_ref[:n_c]).abs().max() / scale
-        assert err_c < 1e-8, f"cameras ({per_pixel}): {err_c:.2e}"
-        g_d = land["g"].reshape(-1) if per_pixel else g[n_c:]
-        assert (g_d - g_ref[n_c:]).abs().max() / scale < 1e-8, f"depth ({per_pixel})"
+    base, geo, rows, num_pairs = _extended()
+    N, C = base["q"].shape[0], base["alpha"].shape[0]
+    n_c = 6 * N + 5 * C
+    _, _, g, land = lm_system(
+        base, geo, rows, n_c, num_pairs, need_jac=True,
+        clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
+    )  # fmt: skip
+    delta = torch.zeros(n_c + base["a"].numel(), dtype=DT, requires_grad=True)
+    (g_ref,) = torch.autograd.grad(_lm_cost(delta, base, geo, rows, num_pairs), delta)
+    scale = g_ref.abs().max()
+    for j, name in enumerate(("k2", "cx", "cy")):
+        sl = slice(6 * N + (2 + j) * C, 6 * N + (3 + j) * C)
+        assert g_ref[sl].abs().max() > 1e-4 * scale, f"degenerate: {name}"
+    err_c = (g[:n_c] - g_ref[:n_c]).abs().max() / scale
+    assert err_c < 1e-8, f"cameras: {err_c:.2e}"
+    assert (land["g"].reshape(-1) - g_ref[n_c:]).abs().max() / scale < 1e-8, "depth"
 
 
 def test_extended_keeps_base_columns():
@@ -692,70 +669,60 @@ def test_aspect_cost_matches_gd_camera():
         base, geo, rows, num_pairs = _make_problem(seed=4, aspect=ASPECT)
         if k1 is not None:
             base["k1"] = torch.tensor(k1, dtype=DT)
-        n = 8 * base["q"].shape[0] + 5 * base["alpha"].shape[0]
+        n_c = 6 * base["q"].shape[0] + 5 * base["alpha"].shape[0]
         kw = {"clamp_max": CLAMP, "huber_delta": DELTA, "min_depth": MIN_DEPTH}
-        cost = lm_system(base, geo, rows, n, num_pairs, need_jac=False, **kw)[0]
-        ref, _, valid = _reference(torch.zeros(n, dtype=DT), base, geo, rows, num_pairs)
+        cost = lm_system(base, geo, rows, n_c, num_pairs, need_jac=False, **kw)[0]
+        ref, _, valid = _reference(
+            torch.zeros(n_c + base["a"].numel(), dtype=DT), base, geo, rows, num_pairs
+        )
         assert valid.float().mean() > 0.3, "too few valid residuals"
         assert torch.allclose(cost, ref, rtol=1e-9, atol=1e-12), (k1, cost, ref)
         square = {k: v for k, v in geo.items() if k != "aspect"}
-        c_sq = lm_system(base, square, rows, n, num_pairs, need_jac=False, **kw)[0]
+        c_sq = lm_system(base, square, rows, n_c, num_pairs, need_jac=False, **kw)[0]
         assert abs(float(c_sq - cost)) > 1e-3 * abs(float(cost)), "aspect unused"
 
 
 def test_aspect_gradient_matches_gd_autograd():
     """With ``f_y = f aspect`` the analytic gradient (poses, focal scales, k1,
-    depth; per-image and per-pixel) matches autograd of the GD loss."""
-    for per_pixel in (False, True):
-        for k1 in (None, (0.08, -0.05)):
-            base, geo, rows, num_pairs = _make_problem(
-                seed=4, per_pixel=per_pixel, aspect=ASPECT
-            )
-            if k1 is not None:
-                base["k1"] = torch.tensor(k1, dtype=DT)
-            N, C = base["q"].shape[0], base["alpha"].shape[0]
-            n_c = 6 * N + 5 * C
-            n = n_c if per_pixel else n_c + 2 * N
-            _, _, g, land = lm_system(
-                base, geo, rows, n, num_pairs, need_jac=True,
-                clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
-            )  # fmt: skip
-            n_d = base["a"].numel() if per_pixel else 2 * N
-            delta = torch.zeros(n_c + n_d, dtype=DT, requires_grad=True)
-            ref, _, _ = _reference(delta, base, geo, rows, num_pairs)
-            (g_ref,) = torch.autograd.grad(ref, delta)
-            scale = g_ref.abs().max()
-            cam = slice(0, 6 * N + (2 if k1 else 1) * C)  # poses, alpha (, k1)
-            err_c = (g[cam] - g_ref[cam]).abs().max() / scale
-            assert err_c < 1e-8, f"cameras ({per_pixel}, {k1}): {err_c:.2e}"
-            g_d = land["g"].reshape(-1) if per_pixel else g[n_c:]
-            err_d = (g_d - g_ref[n_c:]).abs().max() / scale
-            assert err_d < 1e-8, f"depth ({per_pixel}, {k1}): {err_d:.2e}"
+    per-pixel depth) matches autograd of the GD loss."""
+    for k1 in (None, (0.08, -0.05)):
+        base, geo, rows, num_pairs = _make_problem(seed=4, aspect=ASPECT)
+        if k1 is not None:
+            base["k1"] = torch.tensor(k1, dtype=DT)
+        N, C = base["q"].shape[0], base["alpha"].shape[0]
+        n_c = 6 * N + 5 * C
+        _, _, g, land = lm_system(
+            base, geo, rows, n_c, num_pairs, need_jac=True,
+            clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
+        )  # fmt: skip
+        delta = torch.zeros(n_c + base["a"].numel(), dtype=DT, requires_grad=True)
+        ref, _, _ = _reference(delta, base, geo, rows, num_pairs)
+        (g_ref,) = torch.autograd.grad(ref, delta)
+        scale = g_ref.abs().max()
+        cam = slice(0, 6 * N + (2 if k1 else 1) * C)  # poses, alpha (, k1)
+        err_c = (g[cam] - g_ref[cam]).abs().max() / scale
+        assert err_c < 1e-8, f"cameras ({k1}): {err_c:.2e}"
+        err_d = (land["g"].reshape(-1) - g_ref[n_c:]).abs().max() / scale
+        assert err_d < 1e-8, f"depth ({k1}): {err_d:.2e}"
 
 
 def test_aspect_extended_gradient_matches_autograd():
     """Extended layout with ``f_y = f aspect``: every camera column (k1, k2 and
     the principal point of source and target included) and the depth match
     autograd of the LM cost."""
-    for per_pixel in (False, True):
-        base, geo, rows, num_pairs = _extended(per_pixel, aspect=ASPECT)
-        N, C = base["q"].shape[0], base["alpha"].shape[0]
-        n_c = 6 * N + 5 * C
-        n = n_c if per_pixel else n_c + 2 * N
-        _, _, g, land = lm_system(
-            base, geo, rows, n, num_pairs, need_jac=True,
-            clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
-        )  # fmt: skip
-        n_d = base["a"].numel() if per_pixel else 2 * N
-        delta = torch.zeros(n_c + n_d, dtype=DT, requires_grad=True)
-        (g_ref,) = torch.autograd.grad(
-            _lm_cost(delta, base, geo, rows, num_pairs), delta
-        )
-        scale = g_ref.abs().max()
-        err_c = (g[:n_c] - g_ref[:n_c]).abs().max() / scale
-        assert err_c < 1e-8, f"cameras ({per_pixel}): {err_c:.2e}"
-        g_d = land["g"].reshape(-1) if per_pixel else g[n_c:]
-        assert (g_d - g_ref[n_c:]).abs().max() / scale < 1e-8, f"depth ({per_pixel})"
+    base, geo, rows, num_pairs = _extended(aspect=ASPECT)
+    N, C = base["q"].shape[0], base["alpha"].shape[0]
+    n_c = 6 * N + 5 * C
+    _, _, g, land = lm_system(
+        base, geo, rows, n_c, num_pairs, need_jac=True,
+        clamp_max=CLAMP, huber_delta=DELTA, min_depth=MIN_DEPTH,
+    )  # fmt: skip
+    delta = torch.zeros(n_c + base["a"].numel(), dtype=DT, requires_grad=True)
+    (g_ref,) = torch.autograd.grad(_lm_cost(delta, base, geo, rows, num_pairs), delta)
+    scale = g_ref.abs().max()
+    err_c = (g[:n_c] - g_ref[:n_c]).abs().max() / scale
+    assert err_c < 1e-8, f"cameras: {err_c:.2e}"
+    assert (land["g"].reshape(-1) - g_ref[n_c:]).abs().max() / scale < 1e-8, "depth"
 
 
 def test_unit_aspect_is_the_square_pixel_system():

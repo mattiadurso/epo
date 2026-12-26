@@ -1,4 +1,4 @@
-"""The pair re-test of ``epo.epolm`` (``retest_pairs`` / ``top_up_at``).
+"""The pair re-test of ``epo.epolm`` (``retest_pairs``).
 
 What it must do: count the pairs again at the current cameras and give each
 its weight by :func:`epo.helpers.reprojection.pair_weights` from the latest
@@ -51,7 +51,6 @@ def _shell(pairs, pair_w=None):
     lm.lm_distortion = False
     lm._lm_ext = False
     lm._intr_act = dict.fromkeys(("f", "k1", "k2", "cx", "cy"), False)
-    lm.depth_mode = "pixel"
     lm.min_points, lm.sampling_factor, lm.reprojection_error = 750, 5, 3.0
     lm.viewgraph_two_way = lm.viewgraph_scale_tolerant = None
     lm.viewgraph_cheirality = False
@@ -65,7 +64,7 @@ def _shell(pairs, pair_w=None):
     lm.set_fixed_images(None)
     lm._set_viewgraph([(NAMES[i], NAMES[j]) for i, j in pairs])
     lm._pair_counts = dict.fromkeys(lm.viewgraph, 2000)
-    lm._pair_args = (None, "balanced")
+    lm._max_pairs = None
     # The 3DFM's camera (k1 = 0, a = 0): the re-test is the construction's.
     lm.lm_params = {"a": torch.zeros(N_IMG, 4, dtype=torch.float64),
                     "k1": torch.zeros(1, dtype=torch.float64)}  # fmt: skip
@@ -196,16 +195,16 @@ def test_a_link_that_turns_strong_is_drawn_like_any_other_pair(counts):
     """The draw keeps the weak links that count fully; one that has
     ``min_points`` inliers now loses that protection, so it draws again."""
     lm = _shell([(0, 1), (1, 2), (0, 2)], torch.ones(6, 6, dtype=torch.float64))
-    lm._pair_args = (1, "balanced")
+    lm._max_pairs = 1
     lm._pair_counts[NAMES[0], NAMES[1]] = 500
     lm.bridge_pairs = {(NAMES[0], NAMES[1])}
-    lm.set_pairs(1, "balanced")
+    lm.set_pairs(1)
     assert _row_pairs(lm) == {(0, 1)}
     lm._pair_w[0, 1] = lm._pair_w[1, 0] = 0.9  # so that it is counted again
     counts.table.update({(0, 1): 800})
     lm.retest_pairs()
     want = _row_pairs(lm)
-    lm.set_pairs(1, "balanced")
+    lm.set_pairs(1)
     assert not lm.bridge_pairs and _row_pairs(lm) == want
 
 
@@ -229,7 +228,7 @@ def test_rows_weights_and_normaliser_follow_the_re_test(counts):
 def test_the_cap_draws_at_most_max_pairs(counts):
     """With max_pairs below the list, exactly max_pairs pairs get rows."""
     lm = _shell([(0, 1), (1, 2), (2, 3)])
-    lm._pair_args = (4, "balanced")
+    lm._max_pairs = 4
     lm.set_pairs(4)
     counts.table.update({(0, 2): 900, (0, 3): 900, (1, 4): 900})
     info = lm.retest_pairs()
@@ -246,19 +245,6 @@ def test_the_pair_test_keeps_its_geometry_after_the_fine_reload(counts):
     c = counts.calls[0]
     assert (c["sampling_factor"], c["border"], c["reprojection_error"]) == (10, 20, 6.0)
     assert c["min_points"] == 750
-
-
-def test_the_re_test_points_are_warm_and_last_and_others_raise():
-    """Both points by default, nothing outside a mapping run; an unknown name
-    raises."""
-    points = epo_lm._retest_points
-    assert epo_lm.TOP_UP_AT == ("warm", "last")
-    assert points(epo_lm.TOP_UP_AT, True) == {"warm", "last"}
-    assert points(epo_lm.TOP_UP_AT, False) == points((), True) == points(None, True)
-    assert points((), True) == set()
-    for bad in (("lats",), (4,)):
-        with pytest.raises(ValueError):
-            points(bad, True)
 
 
 def test_a_promotion_alone_rebuilds_the_rows(counts):

@@ -4,9 +4,8 @@ Walks the rows in groups, turns each row into its ``16 x 16`` block
 ``sum_p w J^T J`` and its ``16`` gradient entries ``sum_p w J^T r`` (22 in
 the extended layout of :mod:`lm_helpers.layout`), and scatters them into the
 dense camera system of ``6N + 5C`` unknowns (pose; focal scale, radial
-``k1``, ``k2`` and principal point per camera; plus ``2N`` with per-image
-depth). The global
-Jacobian is never materialised. With per-pixel depth each edge's own terms
+``k1``, ``k2`` and principal point per camera). The global
+Jacobian is never materialised. Each edge's own per-pixel depth terms
 (``h = sum w J_a^2``, ``g_a = sum w J_a r`` and the coupling ``V = sum w
 J_a J_c``) go into the landmark storage that
 :func:`lm_helpers.solve.solve_schur` eliminates.
@@ -41,7 +40,6 @@ precompute_source_rays_triton = kernel(
     "epo.triton_dev.lm_helpers.system.common", "precompute_source_rays_triton"
 )
 
-_COMPILED = {}
 _FEAT_TGT_CAP_BYTES = int(512 * 2**20)  # cap per-chunk (hp, gp) scratch VRAM
 _DT_TGT_CAP_BYTES = int(512 * 2**20)  # cap per-chunk DT target-major scratch VRAM
 # Per-target DT (+ optional site) lookup footprint above which target-major
@@ -75,15 +73,15 @@ def dt_tgt_eligible(dt_fields, dt_k=1, site=None):
 
 def lm_system(
     params, geo, rows, n_params, num_pairs, need_jac=True, clamp_max=10.0,
-    huber_delta=1.0, min_depth=1e-3, chunk_rows=512, compiled=False,
+    huber_delta=1.0, min_depth=1e-3, chunk_rows=512,
     landmarks=True, backend="triton", row_cost=None, depth_only=False,
     pose_only=False, scale_only=False, scale_lens=None,
 ):  # fmt: skip
     """Full-batch EPO cost and, optionally, its Gauss-Newton system.
 
     Args:
-        params: dict ``q (N, 4)``, ``t (N, 3)``, ``alpha (C,)`` and either
-            ``ab (N, 2)`` (per-image depth) or ``a (N, P)`` (per-pixel);
+        params: dict ``q (N, 4)``, ``t (N, 3)``, ``alpha (C,)`` and
+            ``a (N, P)`` (per-pixel depth scale);
             optionally ``k1``, ``k2`` (``(C,)`` radial terms) and ``c``
             (``(C, 2)`` principal point, replacing ``geo``'s).
         geo: dict ``k_params (C, 3)``, ``edges (N, P, 2)``, ``depth (N, P)``,
@@ -105,22 +103,20 @@ def lm_system(
             ``w`` (``(M,)``), each row's pair weight
             (``EPOLM.retest_pairs``), which scales the row's cost and IRLS
             weights.
-        n_params: size of the dense system: ``8N + 5C`` with per-image
-            depth, ``6N + 5C`` (cameras only) with per-pixel depth.
+        n_params: size of the dense camera system (``6N + 5C``).
         num_pairs: number of viewgraph pairs (cost normaliser, as EPO); the
             sum of the pair weights with ``rows["w"]``.
         need_jac: build the normal equations, not only the cost.
         clamp_max: Residual clamp in px, as EPO.
         huber_delta: Huber threshold in px, as EPO.
         min_depth: Lower clamp of the corrected depth.
-        chunk_rows: Rows per chunk of the cost-only and per-image-depth passes
+        chunk_rows: Rows per chunk of the cost-only and torch camera passes
             (bounds the ``(m, P, 16)`` Jacobian of the torch path).
-        compiled: Use the ``torch.compile`` version of the torch row chain.
-        landmarks: With per-pixel depth, also build the landmark terms (not
-            needed while the depths are frozen).
+        landmarks: Also build the per-pixel landmark terms (not needed while
+            the depths are frozen).
         backend: ``"triton"`` uses the fused kernels of
-            ``triton_dev.lm_helpers.system`` where they run (per-pixel depth,
-            :func:`triton_dev.dispatch.on_triton`) and the reference chain of
+            ``triton_dev.lm_helpers.system`` where they run
+            (:func:`triton_dev.dispatch.on_triton`) and the reference chain of
             :mod:`lm_helpers.residuals` elsewhere; ``"torch"`` always that chain.
         row_cost: A dict (Triton only). A pass that scores the rows stores
             each row's cost and valid count in it; a Jacobian pass at the same
@@ -130,9 +126,9 @@ def lm_system(
         depth_only: When ``True`` (with ``landmarks=True`` on Triton without
             ``feat``), build only ``land['h']`` and ``land['g']`` (cameras
             frozen, no ``H/g/V``).
-        pose_only: When ``True`` (on Triton with per-pixel depth), intrinsics
-            are held frozen so intrinsic Jacobian columns and ``EXT`` tiles are
-            omitted and frozen intrinsic ``V`` rows are zeroed once.
+        pose_only: When ``True`` (on Triton), intrinsics are held frozen so
+            intrinsic Jacobian columns and ``EXT`` tiles are omitted and
+            frozen intrinsic ``V`` rows are zeroed once.
         scale_only: When ``True`` (with ``landmarks=False`` on Triton DT),
             reduce per-edge depth scale terms directly per row and aggregate by
             source lens into ``{"h_s", "g_s", "Hcs"}`` without allocating ``V``.
@@ -143,8 +139,8 @@ def lm_system(
         ``(cost, H, g, land)`` with ``cost`` in float64 equal to EPO's loss
         (mean over pairs of the two per-direction masked-mean Huber terms).
         ``H``/``g`` (float64) are ``None`` without ``need_jac``; ``land`` is
-        the landmark storage of :func:`_new_landmarks` with per-pixel depth
-        and ``landmarks``, ``None`` otherwise. ``H``, ``g`` and ``land`` are
+        the landmark storage of :func:`_new_landmarks` when ``landmarks`` is
+        set, ``None`` otherwise. ``H``, ``g`` and ``land`` are
         all divided by ``num_pairs`` like the cost, except ``land["V"]``:
         a pass over it costs as much as the Schur GEMMs, so it stays
         unscaled and ``land["v_scale"]`` carries the ``1 / num_pairs``.
@@ -152,8 +148,7 @@ def lm_system(
     device, dtype = geo["edges"].device, geo["edges"].dtype
     geo = with_principal_point(params, geo)
     R, t = quat_to_rotmat(params["q"]), params["t"]
-    per_pixel = "a" in params
-    triton = on_triton(geo["edges"], when=backend == "triton" and per_pixel)
+    triton = on_triton(geo["edges"], when=backend == "triton")
     feat = geo.get("feat")
     if feat is not None and (feat.get("record") is not None or not _feat_triton(feat)):
         triton = False
@@ -162,7 +157,6 @@ def lm_system(
     # full landmarks so _scale_direction still receives the depth coupling terms.
     triton_scale_only = bool(
         need_jac
-        and per_pixel
         and scale_only
         and scale_lens is not None
         and not landmarks
@@ -170,9 +164,7 @@ def lm_system(
         and triton
         and feat is None
     )
-    build_land = (
-        need_jac and per_pixel and (landmarks or (scale_only and not triton_scale_only))
-    )
+    build_land = need_jac and (landmarks or (scale_only and not triton_scale_only))
     if not triton:
         # 0-d tensors: a float would be baked in, recompiling every clamp stage
         clamp_max = torch.as_tensor(clamp_max, device=device, dtype=dtype)
@@ -286,15 +278,14 @@ def lm_system(
                     b = b[:2]
             else:
                 c_rows, b = _group_torch(
-                    params, geo, rows, group, R, t, g_land, need_jac,
-                    compiled=compiled, **kw,
-                )  # fmt: skip
+                    params, geo, rows, group, R, t, g_land, need_jac, **kw
+                )
                 cost += c_rows.double().sum()
             blocks.append(b)
     H = g = None
     if need_jac:
         H, g = _assemble(
-            rows, blocks, per_pixel, (n_params, device, dtype), num_pairs,
+            rows, blocks, (n_params, device, dtype), num_pairs,
             pose_only=triton_pose_only,
         )  # fmt: skip
     if triton_scale_only:
@@ -344,7 +335,8 @@ def _feat_triton(feat):
 def _row_feat_triton(geo, rows, sl):
     """The featuremetric term's per-row inputs of the kernels for rows
     ``sl`` (``triton_dev.lm_helpers.system.cost.lm_rows_cost_triton``): the
-    maps and reference features whole, each row's map (``-1`` for a row
+    maps and reference features whole (``(N, P, C)`` or ``(M, P, C)`` with
+    ``row_src=True``), each row's map (``-1`` for a row
     sampling a pyramid level, which has no map: its points are masked, as
     :func:`_row_feat`), scale and the cutoff.
     """
@@ -385,8 +377,13 @@ def _row_feat_triton(geo, rows, sl):
                 "plan": lst["plans"].get((sl.start, sl.stop)),
             }
     cut = f["cutoff_buf"][sl] if "cutoff_buf" in f else f["cutoff"]
-    out = {"maps": f["maps"], "src": f["src"], "tgt": ftgt, "scale": scale,
-           "cutoff": cut, "list": lst}  # fmt: skip
+    # row_src: per-row (M, P, C) redrawn references instead of per-image (N, P, C).
+    row_src = bool(f.get("row_src", False))
+    src_f = f["src"][sl] if row_src else f["src"]
+    out = {
+        "maps": f["maps"], "src": src_f, "tgt": ftgt, "scale": scale,
+        "cutoff": cut, "list": lst, "row_src": row_src,
+    }  # fmt: skip
     if f.get("ray_x") is not None:
         out["ray_x"] = f["ray_x"]
         out["ray_y"] = f["ray_y"]
@@ -431,13 +428,7 @@ def lm_feat_norms(
     order), or ``None`` when the caller should use the torch recording path.
     """
     feat = geo.get("feat")
-    per_pixel = "a" in params
-    if (
-        feat is None
-        or not per_pixel
-        or not on_triton(geo["edges"])
-        or not _feat_triton(feat)
-    ):
+    if feat is None or not on_triton(geo["edges"]) or not _feat_triton(feat):
         return None
     geo = with_principal_point(params, geo)
     R, t = quat_to_rotmat(params["q"]), params["t"]
@@ -872,7 +863,7 @@ def _kernel_args(
         kw["ew"] = geo["ew"]
     if "ph" in geo:  # the photometric shifts of the rows' lanes (lm_helpers.photo)
         kw["ph"] = geo["ph"][sl]
-    if "pw" in geo:  # their cost weights (lm_helpers.photo)
+    if "pw" in geo:  # per-lane cost weights (photometric or visibility)
         kw["pw"] = geo["pw"][sl]
     return targs, kw
 
@@ -903,9 +894,8 @@ def _segments(rows, sl, max_rows=None):
 
 
 def _group_torch(
-    params, geo, rows, group, R, t, land, need_jac, clamp_max, huber_delta,
-    min_depth, compiled,
-):  # fmt: skip
+    params, geo, rows, group, R, t, land, need_jac, clamp_max, huber_delta, min_depth
+):
     """Cost and ``(Hb, gb)`` of one group of rows with the reference chain.
 
     ``clamp_max`` / ``huber_delta`` are 0-d tensors (see :func:`lm_system`).
@@ -921,20 +911,20 @@ def _group_torch(
         kw["site"], kw["site_idx"] = geo["site"], _site_idx(geo, rows, group[0])
         if "ph" in geo:  # the photometric shifts (lm_helpers.photo)
             kw["ph"] = geo["ph"][group[0]]
-        if "pw" in geo:  # their cost weights (lm_helpers.photo)
-            kw["pw"] = geo["pw"][group[0]]
+    if "pw" in geo:  # per-lane cost weights (lm_helpers.photo, lm_helpers.visibility)
+        kw["pw"] = geo["pw"][group[0]]
     if "feat" in geo:  # the featuremetric term (EPOLM's coarse stages)
         kw["feat"] = _row_feat(geo, rows, group[0])
     if "ew" in geo:  # the soft mutual check's per-edge weights, per row
         kw["ew"] = geo["ew"][rows["src"][group[0]]]
     w = rows["w"][group[0]] if "w" in rows else None
     if not need_jac:
-        c_rows = _row_terms_fn(compiled)(*args, **kw, need_jac=False)[0]
+        c_rows = lm_row_terms(*args, **kw, need_jac=False)[0]
         return c_rows if w is None else c_rows * w, None
     kw["ext"] = rows["ext"]
     if rows["ext"] and "lvl" in rows:
         kw["pp_scale_t"] = torch.exp2(-rows["lvl"][group[0]].to(args[0].dtype))
-    out = _row_terms_fn(compiled, blocks=True)(*args, **kw, need_land=land is not None)
+    out = lm_row_blocks(*args, **kw, need_land=land is not None)
     if w is not None:
         # Every output is linear in the row's IRLS weights, which the pair
         # weight scales (as the Triton kernel's inv_n).
@@ -958,7 +948,8 @@ def _row_feat(geo, rows, sl):
     """The featuremetric term's per-row inputs for rows ``sl``
     (:func:`lm_helpers.residuals._feature_terms`) from ``geo["feat"]``:
     ``maps (N, Hf, Wf, C)``, ``mask (N, P)`` (the measured edges), ``src (N,
-    P, C)`` (their reference features), ``scale (N, 2)`` (map over working
+    P, C)`` (or ``(M, P, C)`` with ``row_src=True``; their reference features),
+    ``scale (N, 2)`` (map over working
     frame, per axis) and the Tukey ``cutoff``. A row that samples a pyramid
     level (``magnified_attach``) has no feature map there: its points are
     masked.
@@ -976,7 +967,8 @@ def _row_feat(geo, rows, sl):
             ftgt_safe = tgt
     else:
         ftgt_safe = tgt
-    out = {"maps": f["maps"], "tgt": ftgt_safe, "mask": mask, "src": f["src"][src]}
+    src_f = f["src"][sl] if f.get("row_src", False) else f["src"][src]
+    out = {"maps": f["maps"], "tgt": ftgt_safe, "mask": mask, "src": src_f}
     cut = f["cutoff_buf"][sl] if "cutoff_buf" in f else f["cutoff"]
     out.update(scale=f["scale"][tgt], cutoff=cut, record=f.get("record"))
     out.update(record_full=f.get("record_full"))
@@ -985,32 +977,12 @@ def _row_feat(geo, rows, sl):
     return out
 
 
-def _row_terms_fn(compiled: bool, blocks: bool = False):
-    """Return the row function, or its lazily built ``torch.compile`` version.
-
-    Args:
-        compiled: use ``torch.compile``.
-        blocks: :func:`lm_row_blocks` (reduced in place) instead of
-            :func:`lm_row_terms` (returns the Jacobian).
-    """
-    fn = lm_row_blocks if blocks else lm_row_terms
-    if not compiled:
-        return fn
-    key = "blocks" if blocks else "terms"
-    if key not in _COMPILED:
-        _COMPILED[key] = torch.compile(fn, dynamic=True)
-    return _COMPILED[key]
-
-
-def _assemble(rows, blocks, per_pixel, shape, num_pairs, pose_only=False):
+def _assemble(rows, blocks, shape, num_pairs, pose_only=False):
     """The dense ``(H, g)`` (float64, divided by ``num_pairs``) from the
     groups' per-row blocks; ``shape`` is ``(n_params, device, dtype)``.
     """
     n_params, device, dtype = shape
-    if pose_only and per_pixel:
-        n = 16
-    else:
-        n = rows["n_cam"] if per_pixel else rows["n_cam"] + 2  # per-image (a, b)
+    n = 16 if pose_only else rows["n_cam"]
     # Accumulate in the working dtype (fp32 in EPO; each entry sums only
     # a few hundred terms); the solve upcasts.
     H = torch.zeros(n_params, n_params, device=device, dtype=dtype)
@@ -1285,12 +1257,8 @@ def _row_inputs(params, geo, rows, sl, R, t):
     src, tgt = rows["src"][sl], rows["tgt"][sl]
     cam_s, cam_t = rows["cam_s"][sl], rows["cam_t"][sl]
     k_t, dt_idx, hw_t = _target_args(geo, rows, sl, tgt, cam_t)
-    if "a" in params:  # per-pixel scale, no shift
-        a = params["a"][src]
-        b = torch.zeros_like(a[:, :1])
-    else:
-        ab = params["ab"][src]
-        a, b = ab[:, 0:1], ab[:, 1:2]
+    a = params["a"][src]
+    b = torch.zeros_like(a[:, :1])
     # Per-row field index (the level field's with magnified_attach rows);
     # per-edge with oriented fields: K fields per slot, slot-major.
     fld = dt_idx
@@ -1312,7 +1280,7 @@ def _image_sources(params, geo, rows, min_depth, xy=None):
     batch exactly what :func:`_row_inputs` would make of it (elementwise ops
     on the same values), without recomputing it once per row.
     """
-    a = params["a"]  # per-pixel depth only
+    a = params["a"]
     cam = torch.zeros(a.shape[0], dtype=torch.long, device=a.device)
     cam[rows["src"]] = rows["cam_s"]  # one camera per source image
     k1, k2 = (params[k][cam] if k in params else None for k in ("k1", "k2"))

@@ -1,22 +1,22 @@
-"""Coarse-start selection (``EPOLM._run_coarse`` / ``_select_start``).
+"""Automatic smooth coarse subspace and oriented-field setup (``EPOLM._run_coarse``).
 
-Verifies that multi-start selection:
-1. Scores every start on one common edge set (the union of the hard mutual
-   check's survivors across starts), removing the bias toward a start that
-   drops more edges (including all-dropped images scoring 0) while still
-   dropping edges that fail every start.
-2. Uses distinct per-start oriented bins in both the mutual check and the cost
-   when the last stage uses oriented fields, leaves coarse stages isotropic,
-   and caches the built fields/bins for ``_oriented_setup`` (including
-   ``magnified_attach`` level-field extension and already-attached reuse).
-3. Stays isotropic for ``oriented=None`` / ``from="fine"``, does nothing for a
-   single start, primes oriented kernels outside timing, restores state on
-   error, and matches between Triton and torch backends on CUDA.
+Verifies that:
+1. ``EPOLM.forward`` and ``SolverConfig`` expose no smooth-subspace knob.
+2. With ``schedule="depth_last"`` and strictly more than 4 free cameras, coarse
+   stage 0 automatically uses the smooth pose subspace, coarse stage 1 does not,
+   and the last stage builds its oriented fields and bins once.
+3. With ``<= 4`` free cameras (including via ``fixed_images``, ``dropped_images``,
+   ``fixed_poses``, or single-query localization) or a non-``depth_last``
+   schedule, coarse stage 0 leaves ``_smooth_Q`` off.
+4. ``_oriented_setup`` builds oriented fields and bins for ``prefix=""`` and
+   ``prefix="fine_"``, respects ``from="fine"``, attaches tele-level fields,
+   and primes oriented kernels outside the timing.
 """
 
 from __future__ import annotations
 
-import math
+import dataclasses
+import inspect
 import os
 import sys
 from types import SimpleNamespace
@@ -28,14 +28,13 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from epo import epolm as epo_lm
-from epo.epolm import EPOLM
+from epo.epolm import _FIX_FIRST_POSE, EPOLM, SolverConfig
 from epo.lm_helpers import build_rows, rotmat_to_quat
 from epo.losses.dt_loss import compute_distance_field
 
-HW, FOCAL, DEPTH, BASE = (64, 64), 50.0, 10.0, 2.0  # shift f b / Z = 10 px
+HW, FOCAL, DEPTH, BASE = (64, 64), 50.0, 10.0, 2.0
 YS = torch.arange(12.0, 52.0)
 N_PAD = 2
-KW = {"clamp_max": 3.0, "huber_delta": 0.5, "chunk_rows": 64}
 ON_CFG = {"bins": 8, "polarity": True, "tol": 2.0}
 
 
@@ -57,44 +56,36 @@ def _pack_edges(spec, dev):
     ims, emaps, raw, dts, maps = [], [], [], [], []
     for cols_signs in spec:
         im, em = _vertical_step_image(cols_signs)
-        ims.append(im.to(dev))
-        emaps.append(em.to(dev))
+        ims.append(im)
+        emaps.append(em)
         pts = [torch.stack([torch.full_like(YS, c), YS], -1) for c, _ in cols_signs]
-        raw.append(torch.cat(pts).to(dev))
+        raw.append(torch.cat(pts))
         dts.append(compute_distance_field(em.float(), device=dev))
-        maps.append(torch.full(HW, DEPTH, device=dev))
+        maps.append(torch.full(HW, DEPTH))
     max_e = max(e.shape[0] for e in raw) + N_PAD
-    E = torch.zeros(len(spec), max_e, 2, device=dev)
-    pad = torch.zeros(len(spec), max_e, dtype=torch.bool, device=dev)
+    E = torch.zeros(len(spec), max_e, 2)
+    pad = torch.zeros(len(spec), max_e, dtype=torch.bool)
     for i, e in enumerate(raw):
         E[i, : e.shape[0]], pad[i, : e.shape[0]] = e, True
     return E, pad, ims, emaps, torch.stack(dts)[:, None], maps
 
 
-def _build_lm(spec, device="cpu", oriented_cfg=None):
-    """Minimal ``EPOLM`` for real ``_select_start`` / ``_oriented_setup`` runs."""
-    dev = torch.device(device)
+def _build_lm(spec, oriented_cfg=None):
+    """Minimal ``EPOLM`` for ``_oriented_setup`` unit tests."""
+    dev = torch.device("cpu")
     E, pad, ims, emaps, dts, maps = _pack_edges(spec, dev)
     lm = object.__new__(EPOLM)
     lm.device, lm.dtype = dev, torch.float32
     lm.num_images, lm.num_pairs, lm.n_params = len(spec), 1, 6 * len(spec) + 5
-    lm.lm_backend = "triton" if dev.type == "cuda" else "torch"
-    lm.lm_compiled, lm.depth_mode = False, "pixel"
     ns = SimpleNamespace
     lm.intrinsics = ns(
-        k_params=torch.tensor([[FOCAL, 31.5, 31.5]], device=dev),
-        aspect=torch.ones(1, device=dev),
+        k_params=torch.tensor([[FOCAL, 31.5, 31.5]]), aspect=torch.ones(1)
     )
     lm.edges_padded, lm.pad_masks = ns(params=E), ns(params=pad)
-    lm.sampled_depth = ns(
-        depth=torch.full(E.shape[:2], DEPTH, device=dev), min_depth=1e-3
-    )
-    lm.images_hw = ns(
-        params=torch.tensor([HW] * len(spec), dtype=torch.int32, device=dev)
-    )
+    lm.sampled_depth = ns(depth=torch.full(E.shape[:2], DEPTH), min_depth=1e-3)
+    lm.images_hw = ns(params=torch.tensor([HW] * len(spec), dtype=torch.int32))
     lm.dt_fields = ns(params=dts)
     lm.edge_extractor = ns(canny=ns(sigma=(1.0, 1.0), kernel_size=(5, 5)))
-    # Reversed alphabetical mapping (b.jpg -> 0, a.jpg -> 1) tests image-name indexing.
     names = ["b.jpg", "a.jpg"]
     lm.image_id_map = {n: i for i, n in enumerate(names)}
     lm.images = {
@@ -104,47 +95,100 @@ def _build_lm(spec, device="cpu", oriented_cfg=None):
         }
         for i in range(len(spec))
     }  # fmt: skip
-    lm._rows = build_rows(torch.tensor([[0, 1, 0, 0]], device=dev), 2, 1, dev)
-    lm._on_cfg, lm._on, lm._on_cache = oriented_cfg, None, None
+    lm._rows = build_rows(torch.tensor([[0, 1, 0, 0]]), 2, 1, dev)
+    lm._on_cfg, lm._on = oriented_cfg, None
     lm._on_primed, lm._on_untimed = True, 0.0
     lm._prior_on, lm._pp_prior, lm.rx_info = False, None, {}
     return lm
 
 
-def _params(tx1, n_edges, device="cpu", roll_deg=0.0):
-    """Two-camera state: camera 0 at origin, camera 1 shifted/rolled."""
-    dev = torch.device(device)
-    th = math.radians(roll_deg)
-    c, s = math.cos(th), math.sin(th)
-    R1 = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], device=dev)
-    R = torch.stack([torch.eye(3, device=dev), R1])
+def _params(tx1, n_edges):
+    """Two-camera state: camera 0 at origin, camera 1 shifted along x."""
+    R = torch.eye(3).expand(2, 3, 3).clone()
     return {
         "q": rotmat_to_quat(R),
-        "t": torch.tensor([[0.0, 0.0, 0.0], [tx1, 0.0, 0.0]], device=dev),
-        "alpha": torch.zeros(1, device=dev),
-        "k1": torch.zeros(1, device=dev),
-        "a": torch.zeros(2, n_edges, device=dev),
+        "t": torch.tensor([[0.0, 0.0, 0.0], [tx1, 0.0, 0.0]]),
+        "alpha": torch.zeros(1),
+        "k1": torch.zeros(1),
+        "a": torch.zeros(2, n_edges),
     }
+
+
+_SYNTHETIC_OFFSETS = (
+    (0.0, 0.0),
+    (-0.15, 0.0),
+    (-0.10, -0.12),
+    (0.12, -0.08),
+    (-0.05, 0.14),
+    (0.14, 0.10),
+)
+_BASE_CFG = SolverConfig(
+    clamp_max=(25.0, 10.0, 3.0),
+    schedule="depth_last",
+    oriented=ON_CFG,
+    fine_edges=None,
+    mutual_check=True,
+    tangent=None,
+    photometric=False,
+    anneal=0,
+    restart_last=0,
+    max_num_iterations=2,
+    max_coarse_iterations=4,
+    max_total_iterations=10,
+)
+
+
+def _synthetic_scene(n_views=5):
+    """Small synthetic scene on CPU (3..6 views) for end-to-end ``forward`` checks."""
+    if not (3 <= n_views <= len(_SYNTHETIC_OFFSETS)):
+        raise ValueError(f"n_views must be in 3..{len(_SYNTHETIC_OFFSETS)}")
+    h, w, f = 64, 64, 80.0
+    yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    K = torch.tensor([[f, 0.0, w / 2], [0.0, f, h / 2], [0.0, 0.0, 1.0]])
+    entries = {}
+    for i, (tx, ty) in enumerate(_SYNTHETIC_OFFSETS[:n_views]):
+        img = torch.full((3, h, w), 0.15)
+        bx = xx - int(round(tx * f / 6.0))
+        by = yy - int(round(ty * f / 6.0))
+        img[:, ((bx // 8) + (by // 8)) % 2 == 0] = 0.8
+        pose = torch.eye(4)
+        pose[0, 3], pose[1, 3] = tx, ty
+        entries[f"v{i}.png"] = {
+            "image": img,
+            "depth": torch.full((h, w), 6.0),
+            "pose": pose,
+            "intrinsic": K,
+        }
+    return EPOLM.from_ff(
+        entries,
+        device="cpu",
+        backend="torch",
+        fuse_reduction=False,
+        use_amp=False,
+        warm_start_steps=0,
+        min_points=1,
+        max_edges_points=256,
+        edge_gate=None,
+        edge_boost=None,
+    )
 
 
 def _attach_tele_level(lm):
     """Attach one level-1 slot (slot 2, 32x32) and a matching level row to ``lm``."""
-    dev = lm.device
     im_lvl, em_lvl = _vertical_step_image(((10.0, 1),), hw=(32, 32))
-    im_lvl, em_lvl = im_lvl.to(dev), em_lvl.to(dev)
-    dt_lvl = compute_distance_field(em_lvl.float(), device=dev)
+    dt_lvl = compute_distance_field(em_lvl.float(), device=lm.device)
     dt_pad = F.pad(dt_lvl[None], (0, 32, 0, 32), mode="replicate")[0]
     lm._lvl_dt = dt_pad[None, None]
     lm._lvl_src = [(im_lvl[None], em_lvl.float())]
     rows = build_rows(
-        torch.tensor([[0, 1, 0, 0]], device=dev), 2, 1, dev,
-        extra=torch.tensor([[0, 1, 0, 0, 0]], device=dev),
+        torch.tensor([[0, 1, 0, 0]]), 2, 1, lm.device,
+        extra=torch.tensor([[0, 1, 0, 0, 0]]),
     )  # fmt: skip
     tag, tgt = rows["row_tag"], rows["tgt"]
     lvl = torch.where(tag >= 0, torch.ones_like(tgt), torch.zeros_like(tgt))
     dt_idx = torch.where(tag >= 0, torch.full_like(tgt, 2), tgt)
     hw_t = lm.images_hw.params[tgt].clone()
-    hw_t[tag >= 0] = torch.tensor([32, 32], dtype=hw_t.dtype, device=dev)
+    hw_t[tag >= 0] = torch.tensor([32, 32], dtype=hw_t.dtype)
     rows.update(lvl=lvl, dt_idx=dt_idx, hw_t=hw_t)
     lm._rows, lm.num_pairs = rows, 2
 
@@ -170,221 +214,203 @@ def _spy_oriented_calls(monkeypatch):
     return calls
 
 
-def test_common_edge_set_blocks_drop_all_zero_bias():
-    """A start that drops every edge via a bad pose cannot beat a good start."""
-    # Image 0 col 30 <-> image 1 col 20 at true shift -BASE (10 px);
-    # image 0 col 50 and image 1 col 45 are unmatched clutter in both starts.
-    lm = _build_lm((((30.0, 1), (50.0, 1)), ((20.0, 1), (45.0, 1))))
-    n_e = lm.edges_padded.params.shape[1]
-    pad_orig = lm.pad_masks.params.clone()
-    p_bad = _params(-BASE - 1.4, n_e)  # shift -17 px: drops all valid edges
-    p_good = _params(-BASE + 0.08, n_e)  # 0.4 px off true match
+def _record_stages(lm, monkeypatch):
+    """Spy on ``_run_stage`` and record ``(clamp, stage, has_smooth, has_on)``."""
+    seen, orig_stage = [], lm._run_stage
 
-    # Confirm the old per-start rule would pick p_bad (0.0 < good_cost).
-    drop_bad = lm._mutual_mask(p_bad, {})
-    assert torch.equal(drop_bad, pad_orig)
-    lm.pad_masks.params &= ~drop_bad
-    old_bad_cost = float(lm._evaluate(p_bad, False, **KW)[0])
-    lm.pad_masks.params.copy_(pad_orig)
-    lm.pad_masks.params &= ~lm._mutual_mask(p_good, {})
-    old_good_cost = float(lm._evaluate(p_good, False, **KW)[0])
-    lm.pad_masks.params.copy_(pad_orig)
-    assert old_bad_cost == 0.0 < old_good_cost
+    def spy_stage(params, clamp, stage, step, iters, auc, **o):
+        seen.append((clamp, stage, lm._smooth_Q is not None, lm._on is not None))
+        return orig_stage(params, clamp, stage, step, iters, auc, **o)
 
-    seen_masks = []
+    monkeypatch.setattr(lm, "_run_stage", spy_stage)
+    return seen
+
+
+def test_smooth_subspace_removed_from_public_api():
+    """``EPOLM.forward`` and ``SolverConfig`` expose no smooth-subspace knob."""
+    params = inspect.signature(EPOLM.forward).parameters
+    fields = {f.name for f in dataclasses.fields(SolverConfig)}
+    assert not any("smooth" in name for name in params)
+    assert not any("smooth" in name for name in fields)
+    assert _FIX_FIRST_POSE is True
+
+
+def test_five_free_views_enables_smooth_and_builds_oriented_fields(monkeypatch):
+    """5 free views enable smooth stage 0 and oriented fields."""
+    lm = _synthetic_scene(5)
+    calls = _spy_oriented_calls(monkeypatch)
+    seen = _record_stages(lm, monkeypatch)
+    lm.forward(_BASE_CFG)
+    assert seen == [
+        (25.0, 0, True, False),
+        (10.0, 1, False, False),
+        (3.0, 2, False, True),
+    ]
+    assert calls == {"fields": 1, "bins": 1, "lvl": 0}
+    assert "t_oriented" in lm.rx_info and "on_moved_frac" in lm.rx_info
+    assert lm._on is None and lm._smooth_Q is None
+    assert lm.completed_iterations == len(lm.lm_log)
+
+
+@pytest.mark.parametrize(
+    ("n_views", "fixed", "dropped", "expect_smooth"),
+    [
+        (3, None, None, False),
+        (4, None, None, False),
+        (5, ["v0.png"], None, False),
+        (5, None, ["v0.png"], False),
+        (6, ["v0.png"], ["v1.png"], False),
+        (6, ["v0.png"], None, True),
+        (6, None, ["v0.png"], True),
+    ],
+)
+def test_smooth_subspace_free_camera_boundary(
+    monkeypatch, n_views, fixed, dropped, expect_smooth
+):
+    """Coarse stage 0 enables smooth subspace iff strictly more than 4 views are free."""
+    lm = _synthetic_scene(n_views)
+    seen = _record_stages(lm, monkeypatch)
+    lm.forward(_BASE_CFG, fixed_images=fixed, dropped_images=dropped)
+    assert seen == [
+        (25.0, 0, expect_smooth, False),
+        (10.0, 1, False, False),
+        (3.0, 2, False, True),
+    ]
+    assert lm._smooth_Q is None
+
+
+@pytest.mark.parametrize(
+    ("schedule", "fixed_poses"),
+    [("pose", False), ("joint", True)],
+)
+def test_smooth_subspace_off_for_non_depth_last_and_fixed_poses(
+    monkeypatch, schedule, fixed_poses
+):
+    """Non-``depth_last`` schedules and ``fixed_poses=True`` keep ``_smooth_Q`` off."""
+    lm = _synthetic_scene(5)
+    seen = _record_stages(lm, monkeypatch)
+    lm.forward(_BASE_CFG.replace(schedule=schedule), fixed_poses=fixed_poses)
+    assert seen == [
+        (25.0, 0, False, False),
+        (10.0, 1, False, False),
+        (3.0, 2, False, True),
+    ]
+    assert lm._smooth_Q is None
+
+
+def test_localize_single_query_keeps_smooth_off(monkeypatch):
+    """Single-query ``EPOLM.localize`` (1 free of 5) passes no smooth knob or basis."""
+    lm, loc_calls = _synthetic_scene(5), []
+    raw = {"q": lm.lm_params["q"].clone(), "t": lm.lm_params["t"].clone()}
+    orig_forward = lm.forward
+    seen = _record_stages(lm, monkeypatch)
+
+    def spy_forward(config=None, **kw):
+        loc_calls.append((config, kw))
+        return orig_forward(config, **kw)
+
+    monkeypatch.setattr(lm, "forward", spy_forward)
+    lm.localize(
+        ["v4.png"],
+        raw=raw,
+        config={"max_num_iterations": 2, "restart_last": 0},
+    )
+    params = inspect.signature(EPOLM.forward).parameters
+    assert len(loc_calls) == 1
+    loc_cfg, loc_kw = loc_calls[0]
+    assert isinstance(loc_cfg, SolverConfig)
+    assert not any("smooth" in k for k in loc_kw)
+    assert set(loc_kw) <= set(params)
+    assert seen == [(10.0, 0, False, False), (3.0, 1, False, False)]
+    assert lm._smooth_Q is None
+
+
+def test_reloc_solve_query_omits_smooth_option(monkeypatch):
+    """``epo.reloc.solve.solve_query`` passes SolverConfig presets and valid kwargs."""
+    import numpy as np
+
+    from epo.reloc import solve as reloc_solve
+
+    reloc_calls = []
+
+    class _CallableEpo(SimpleNamespace):
+        def __call__(self, config=None, **kw):
+            reloc_calls.append((config, kw))
+
+    epo = _CallableEpo(
+        viewgraph=[("0/000", "0/001")],
+        lm_params={"t": torch.zeros(3, 3)},
+        reanchor_queries=lambda *a, **k: None,
+        add_queries=lambda queries, **k: {queries[0]: 2},
+    )
+    monkeypatch.setattr(
+        reloc_solve,
+        "ransac_gauge",
+        lambda pred, known, floor_m: ((1.0, np.eye(3), np.zeros(3)), np.ones(2, bool)),
+    )
+    monkeypatch.setattr(reloc_solve, "to_world", lambda pred, sim: pred)
+    monkeypatch.setattr(
+        reloc_solve, "_build", lambda *a: (epo, ["0/000", "0/001"], "0/002")
+    )
+    monkeypatch.setattr(reloc_solve, "_write_poses", lambda *a: None)
+    monkeypatch.setattr(reloc_solve, "_read_pose", lambda *a: np.zeros((3, 4)))
+    res = reloc_solve.solve_query(
+        {}, np.zeros((3, 3, 4)), np.zeros((2, 4, 4)), np.ones(3) * 50.0, device="cpu"
+    )
+    params = inspect.signature(EPOLM.forward).parameters
+    assert res.refined is True and len(reloc_calls) == 2
+    assert reloc_calls[0][0] == SolverConfig.reloc_map()
+    assert reloc_calls[1][0] == SolverConfig.reloc_query()
+    assert all(not any("smooth" in k for k in kw) for _, kw in reloc_calls)
+    assert all(set(kw) <= set(params) for _, kw in reloc_calls)
+
+
+def test_oriented_setup_builds_for_last_fine_and_respects_from_fine(monkeypatch):
+    """``_oriented_setup`` builds fields/bins once per stage and skips ``from='fine'``."""
+    spec = (((30.0, 1),), ((20.0, 1),))
+    opts = {"huber_delta": 0.5, "chunk_rows": 64}
+    calls = _spy_oriented_calls(monkeypatch)
+
+    lm = _build_lm(spec, oriented_cfg=ON_CFG)
+    p = _params(-BASE + 0.05, lm.edges_padded.params.shape[1])
+    lm._oriented_setup(p, 3.0, opts, prefix="")
+    assert calls == {"fields": 1, "bins": 1, "lvl": 0}
+    assert lm._on is not None and "t_oriented" in lm.rx_info
+    assert "on_moved_frac" in lm.rx_info
+
+    lm._oriented_setup(p, 3.0, opts, prefix="fine_")
+    assert calls == {"fields": 2, "bins": 2, "lvl": 0}
+    assert "fine_t_oriented" in lm.rx_info
+
+    lm_ff = _build_lm(spec, oriented_cfg={**ON_CFG, "from": "fine"})
+    lm_ff._oriented_setup(p, 3.0, opts, prefix="")
+    assert calls == {"fields": 2, "bins": 2, "lvl": 0} and lm_ff._on is None
+
+
+def test_oriented_setup_tele_levels_and_untimed_priming(monkeypatch):
+    """Tele level fields attach cleanly and kernel priming stays untimed."""
+    spec = (((30.0, 1),), ((20.0, 1),))
+    opts = {"huber_delta": 0.5, "chunk_rows": 64}
+    calls = _spy_oriented_calls(monkeypatch)
+
+    lm = _build_lm(spec, oriented_cfg=ON_CFG)
+    _attach_tele_level(lm)
+    p = _params(-BASE + 0.05, lm.edges_padded.params.shape[1])
+    lm._on_primed = False
+    eval_calls = []
     orig_eval = lm._evaluate
 
-    def spy_eval(p, need_jac, **kw):
-        seen_masks.append(lm.pad_masks.params.clone())
-        return orig_eval(p, need_jac, **kw)
+    def spy_eval(params, need_jac, **kw):
+        eval_calls.append((need_jac, kw.get("landmarks", True)))
+        return orig_eval(params, need_jac, **kw)
 
     lm._evaluate = spy_eval
-    winner = lm._select_start([p_bad, p_good], KW, mutual=True)
-    assert winner is p_good
-    assert torch.equal(lm.pad_masks.params, pad_orig)
-    assert len(seen_masks) == 2 and torch.equal(seen_masks[0], seen_masks[1])
-    kept_i0 = lm.edges_padded.params[0, seen_masks[0][0], 0]
-    kept_i1 = lm.edges_padded.params[1, seen_masks[0][1], 0]
-    assert bool((kept_i0 == 30.0).all()) and kept_i0.numel() == YS.numel()
-    assert bool((kept_i1 == 20.0).all()) and kept_i1.numel() == YS.numel()
-
-
-def test_oriented_selection_switches_per_start_bins_in_mutual_and_cost():
-    """Distinct per-start bins reach both ``_mutual_mask`` and ``_evaluate``,
-    rejecting a 180-deg rolled false match that beats the true start under the
-    isotropic field (even with ``mutual=True``)."""
-    # All edges are +1 steps: 180-deg roll flips the transported normal to -1,
-    # landing img 0 col 30 exactly on img 1 col 42 (isotropic residual 0,
-    # mutual-consistent isotropically, but opposite polarity on oriented fields).
-    spec = (((30.0, 1),), ((20.0, 1), (42.0, 1)))
-    lm_iso = _build_lm(spec, oriented_cfg=None)
-    n_e = lm_iso.edges_padded.params.shape[1]
-    p_wrong = _params(+1.8, n_e, roll_deg=180.0)
-    p_right = _params(-BASE + 0.08, n_e)
-    assert lm_iso._select_start([p_wrong, p_right], KW, mutual=True) is p_wrong
-
-    lm_on = _build_lm(spec, oriented_cfg=ON_CFG)
-    m_bins, e_bins = [], []
-    orig_mutual, orig_eval = lm_on._mutual_mask, lm_on._evaluate
-
-    def spy_mutual(p, opts, soft=False):
-        m_bins.append(lm_on._geo()["dt_bins"].clone())
-        return orig_mutual(p, opts, soft=soft)
-
-    def spy_eval(p, need_jac, **kw):
-        e_bins.append(lm_on._geo()["dt_bins"].clone())
-        return orig_eval(p, need_jac, **kw)
-
-    lm_on._mutual_mask, lm_on._evaluate = spy_mutual, spy_eval
-    winner = lm_on._select_start([p_wrong, p_right], KW, mutual=True)
-    assert winner is p_right and len(m_bins) == 2 and len(e_bins) == 2
-    assert not torch.equal(m_bins[0], m_bins[1])
-    assert torch.equal(m_bins[0], e_bins[0]) and torch.equal(m_bins[1], e_bins[1])
-    assert lm_on._on is None and lm_on._on_cache["params"] is p_right
-
-
-def test_run_coarse_keeps_coarse_stages_isotropic_and_skips_single_start():
-    """All coarse starts run with ``_on is None``; single start skips selection."""
-    lm = _build_lm((((30.0, 1),), ((20.0, 1),)), oriented_cfg=ON_CFG)
-    n_e = lm.edges_padded.params.shape[1]
-    p0 = _params(-BASE, n_e)
-    on_during = []
-
-    def fake_start(params, clamps, smooth, step, caps, auc, opts):
-        on_during.append(lm._on)
-        return _params(-BASE + (0.05 if smooth else 1.5), n_e), step + 1, 0.0
-
-    lm._coarse_start = fake_start
-    lm._prior_ref = None
-    opts = {"schedule": "depth_last", "huber_delta": 0.5, "chunk_rows": 64}
-    caps = (5, 5, 20)
-    _, step, _ = lm._run_coarse(p0, (10.0, 3.0), (False,), caps, None, opts, True)
-    assert step == 1 and lm._on is None and lm._on_cache is None
-
-    on_during.clear()
-    best, step, _ = lm._run_coarse(
-        p0, (10.0, 3.0), (False, True), caps, None, opts, True
-    )
-    assert step == 2 and on_during == [None, None]
-    assert lm._on is None and lm._on_cache is not None
-    assert float(best["t"][1, 0]) == pytest.approx(-BASE + 0.05)
-
-
-def test_oriented_setup_reuses_cache_on_last_and_rebuilds_on_fine(monkeypatch):
-    """``_oriented_setup`` reuses cached fields/bins on the last stage and
-    rebuilds from scratch on ``prefix='fine_'``."""
-    spec = (((30.0, 1),), ((20.0, 1),))
-    opts = {"huber_delta": 0.5, "chunk_rows": 64}
-    lm = _build_lm(spec, oriented_cfg=ON_CFG)
-    n_e = lm.edges_padded.params.shape[1]
-    p0, p1 = _params(-BASE + 0.8, n_e), _params(-BASE + 0.05, n_e)
-    winner = lm._select_start([p0, p1], KW, mutual=True)
-    cached_fields, cached_bins = lm._on_cache["fields"], lm._on_cache["bins"]
-
-    calls = _spy_oriented_calls(monkeypatch)
-    lm._oriented_setup(winner, 3.0, opts, prefix="")
-    assert calls == {"fields": 0, "bins": 0, "lvl": 0}
-    assert lm._on["fields"] is cached_fields and lm._on["bins"] is cached_bins
-    assert lm._on_cache is None and "on_moved_frac" in lm.rx_info
-
-    lm_fine = _build_lm(spec, oriented_cfg=ON_CFG)
-    w_fine = lm_fine._select_start([p0, p1], KW, mutual=True)
-    calls.update(fields=0, bins=0, lvl=0)
-    lm_fine._oriented_setup(w_fine, 3.0, opts, prefix="fine_")
-    assert calls == {"fields": 1, "bins": 1, "lvl": 0}
-
-
-def test_oriented_setup_extends_tele_levels_and_reuses_when_attached(monkeypatch):
-    """Tele rigs: extending level fields + rebinning after ``magnified_attach``
-    and direct reuse when already attached both match building from scratch."""
-    spec = (((30.0, 1),), ((20.0, 1),))
-    opts = {"huber_delta": 0.5, "chunk_rows": 64}
-    lm_tele = _build_lm(spec, oriented_cfg=ON_CFG)
-    n_e = lm_tele.edges_padded.params.shape[1]
-    p0, p1 = _params(-BASE + 0.8, n_e), _params(-BASE + 0.05, n_e)
-    w_tele = lm_tele._select_start([p0, p1], KW, mutual=True)
-
-    calls = _spy_oriented_calls(monkeypatch)
-    _attach_tele_level(lm_tele)
-    lm_tele._oriented_setup(w_tele, 3.0, opts, prefix="")
-    assert calls == {"fields": 0, "bins": 1, "lvl": 1}
-    assert lm_tele._on["fields"].shape[0] == 3 * ON_CFG["bins"]
-    assert lm_tele._on["bins"].shape[0] == 3
-
-    lm_ref = _build_lm(spec, oriented_cfg=ON_CFG)
-    _attach_tele_level(lm_ref)
-    lm_ref._oriented_setup(w_tele, 3.0, opts, prefix="")
-    assert torch.allclose(lm_tele._on["fields"], lm_ref._on["fields"], atol=1e-5)
-    assert torch.equal(lm_tele._on["bins"], lm_ref._on["bins"])
-    c_tele = float(lm_tele._evaluate(w_tele, False, **KW)[0])
-    c_ref = float(lm_ref._evaluate(w_tele, False, **KW)[0])
-    assert c_tele == pytest.approx(c_ref, abs=1e-5)
-
-    # Already attached before _select_start (e.g. second forward call): 0 extra work.
-    lm_att = _build_lm(spec, oriented_cfg=ON_CFG)
-    _attach_tele_level(lm_att)
-    w_att = lm_att._select_start([p0, p1], KW, mutual=True)
-    calls.update(fields=0, bins=0, lvl=0)
-    lm_att._oriented_setup(w_att, 3.0, opts, prefix="")
-    assert calls == {"fields": 0, "bins": 0, "lvl": 0}
-    assert lm_att._on["fields"].shape[0] == 3 * ON_CFG["bins"]
-    assert float(lm_att._evaluate(w_att, False, **KW)[0]) == pytest.approx(
-        c_ref, abs=1e-5
-    )
-
-
-def test_from_fine_priming_and_error_cleanup():
-    """``from="fine"`` stays isotropic; priming is untimed; errors restore state."""
-    spec = (((30.0, 1),), ((20.0, 1), (42.0, 1)))
-    lm_ff = _build_lm(spec, oriented_cfg={**ON_CFG, "from": "fine"})
-    n_e = lm_ff.edges_padded.params.shape[1]
-    p_wrong = _params(+1.8, n_e, roll_deg=180.0)
-    p_right = _params(-BASE + 0.08, n_e)
-    assert lm_ff._select_start([p_wrong, p_right], KW, mutual=True) is p_wrong
-    assert lm_ff._on_cache is None
-
-    lm_p = _build_lm(spec, oriented_cfg=ON_CFG)
-    lm_p._on_primed = False
-    eval_calls = []
-    orig_eval = lm_p._evaluate
-
-    def spy_eval(p, need_jac, **kw):
-        eval_calls.append((need_jac, kw.get("landmarks", True)))
-        return orig_eval(p, need_jac, **kw)
-
-    lm_p._evaluate = spy_eval
-    winner = lm_p._select_start([p_wrong, p_right], KW, mutual=None)
-    assert winner is p_right and lm_p._on_primed and lm_p._on_untimed > 0
-    assert eval_calls == [
-        (True, True), (False, True), (True, False), (False, True), (False, True),
-    ]  # fmt: skip
-
-    pad_orig = lm_p.pad_masks.params.clone()
-    lm_p._on_cache = None
-    lm_p._evaluate = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
-    with pytest.raises(RuntimeError, match="boom"):
-        lm_p._select_start([p_wrong, p_right], KW, mutual=True)
-    assert torch.equal(lm_p.pad_masks.params, pad_orig)
-    assert lm_p._on is None and lm_p._on_cache is None
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels need a GPU")
-def test_oriented_select_start_triton_matches_torch():
-    """CUDA: Triton and torch backends pick the same start and reuse fields."""
-    spec = (((30.0, 1), (50.0, 1)), ((20.0, 1), (42.0, 1), (45.0, 1)))
-    lm_t = _build_lm(spec, device="cuda", oriented_cfg=ON_CFG)
-    lm_r = _build_lm(spec, device="cuda", oriented_cfg=ON_CFG)
-    lm_r.lm_backend = "torch"
-    n_e = lm_t.edges_padded.params.shape[1]
-    cands = [
-        _params(+1.8, n_e, "cuda", roll_deg=180.0),
-        _params(-BASE + 0.08, n_e, "cuda"),
-    ]
-    w_t = lm_t._select_start(cands, KW, mutual=True)
-    w_r = lm_r._select_start(cands, KW, mutual=True)
-    assert w_t is cands[1] and w_r is cands[1]
-    assert torch.equal(lm_t._on_cache["fields"], lm_r._on_cache["fields"])
-    assert torch.equal(lm_t._on_cache["bins"], lm_r._on_cache["bins"])
+    lm._oriented_setup(p, 3.0, opts, prefix="")
+    assert calls == {"fields": 1, "bins": 1, "lvl": 1}
+    assert lm._on["fields"].shape[0] == 3 * ON_CFG["bins"]
+    assert lm._on["bins"].shape[0] == 3
+    assert lm._on_primed and lm._on_untimed > 0
+    assert eval_calls == [(True, True), (False, True), (True, False)]
 
 
 if __name__ == "__main__":

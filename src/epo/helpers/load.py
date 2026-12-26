@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -244,13 +245,80 @@ def frame_image(rgb: torch.Tensor, canvas_hw, fit: str):
     raise ValueError(f"fit must be one of {FITS}, got {fit!r}")
 
 
-def load_frames(image_paths, canvas_hw, fit, device="cpu", max_workers=16, chunk=32):
+def _resize_preload(path, rgb, images_path, target_size, also_sizes, sem):
+    """Resize one decoded RGB image for EPO's working sizes, then release ``sem``."""
+    try:
+        h, w = rgb.shape[-2:]
+        name = relative_image_name(path, images_path)
+        also = {s: _resize_rgb(rgb, w, h, s, False) for s in also_sizes}
+        sq, coords, scale = _resize_rgb(rgb, w, h, target_size, False)
+        entry = {
+            "image_u8": sq.contiguous(),
+            "coords": coords,
+            "scale": scale,
+            "hw": (sq.shape[-2], sq.shape[-1]),
+            "path": path,
+        }
+        if also:
+            entry["also"] = also
+        return name, entry
+    finally:
+        del rgb
+        sem.release()
+
+
+class ImagePreloader:
+    """Resize decoded RGB tensors for EPO on background CPU threads (one decode)."""
+
+    def __init__(
+        self, images_path, target_size, also_sizes=(), max_workers=8, max_pending=16
+    ):
+        """Initialize the background resize pool for ``target_size`` and ``also_sizes``."""
+        self._root, self._size, self._also = images_path, target_size, also_sizes
+        self._sem = threading.Semaphore(max_pending)
+        self._pool = ThreadPoolExecutor(max_workers=max(1, max_workers))
+        self._futures = []
+
+    def submit(self, path, rgb):
+        """Queue ``rgb`` (CPU uint8 CHW); blocks if ``max_pending`` are in flight."""
+        self._sem.acquire()
+        self._futures.append(
+            self._pool.submit(
+                _resize_preload,
+                path,
+                rgb,
+                self._root,
+                self._size,
+                self._also,
+                self._sem,
+            )
+        )
+
+    def close(self):
+        """Shut down the worker pool without waiting (error cleanup)."""
+        self._futures.clear()
+        self._pool.shutdown(wait=False)
+
+    def result(self):
+        """Wait for all resizes and return ``{name: entry}`` sorted by image name."""
+        try:
+            out = dict(f.result() for f in self._futures)
+        finally:
+            self.close()
+        return dict(sorted(out.items()))
+
+
+def load_frames(
+    image_paths, canvas_hw, fit, device="cpu", max_workers=16, chunk=32, on_decode=None
+):
     """Every model's input loader: decode, frame, stack.
 
     The files are decoded on ``max_workers`` threads (:func:`decode_rgb`) and
     framed on ``device`` (:func:`frame_image`), ``chunk`` at a time to bound
     the full-resolution images held in memory. ``canvas_hw`` is one ``(h,
     w)`` for the batch; ``fit`` one of :data:`FITS`, or one per image.
+    ``on_decode(path, rgb)`` receives each decoded CPU uint8 tensor right after
+    its upload so callers can resize for EPO without decoding a second time.
 
     Returns the ``(N, 3, H, W)`` float32 images in ``[0, 1]`` on ``device``
     and the ``(N, 6)`` float64 ``coords`` of :func:`frame_image`.
@@ -266,8 +334,13 @@ def load_frames(image_paths, canvas_hw, fit, device="cpu", max_workers=16, chunk
         for start in range(0, len(image_paths), chunk):
             batch = image_paths[start : start + chunk]
             for i, rgb in enumerate(pool.map(decode_rgb, batch)):
-                rgb = rgb.to(device, non_blocking=True)
-                framed, coords[start + i] = frame_image(rgb, (H, W), fits[start + i])
+                rgb_dev = rgb.to(device, non_blocking=True)
+                if on_decode is not None:
+                    on_decode(batch[i], rgb)
+                del rgb
+                framed, coords[start + i] = frame_image(
+                    rgb_dev, (H, W), fits[start + i]
+                )
                 images[start + i] = framed.float().div_(255.0)
     return images, coords
 
@@ -663,27 +736,30 @@ def load_and_preprocess_depths(
     Returns:
         dict: Updated images_dict with depth maps added
     """
-    depth_path = Path(depth_path)
-    if depth_path.is_dir():
-        depth_file = depth_path / "depths.pth"
+    if isinstance(depth_path, dict):
+        depth_data = depth_path
     else:
-        depth_file = depth_path
+        depth_path = Path(depth_path)
+        if depth_path.is_dir():
+            depth_file = depth_path / "depths.pth"
+        else:
+            depth_file = depth_path
 
-    if not depth_file.exists():
-        warnings.warn(
-            f"Depth file {depth_file} does not exist. Skipping depth loading.",
-            stacklevel=2,
+        if not depth_file.exists():
+            warnings.warn(
+                f"Depth file {depth_file} does not exist. Skipping depth loading.",
+                stacklevel=2,
+            )
+            return images_dict
+
+        # Single read up front; downstream workers only touch the in-memory dict,
+        # so no file-handle / threading concerns. Crop + resize still release the
+        # GIL via PyTorch ops, so threading remains worthwhile. Memory-mapped: the
+        # tensors are read where used, not copied first (garden's 315 MB: 0.06-0.20
+        # -> 0.015 s with every map touched; EPO-LM reads the file twice).
+        depth_data = torch.load(
+            depth_file, map_location="cpu", weights_only=False, mmap=True
         )
-        return images_dict
-
-    # Single read up front; downstream workers only touch the in-memory dict,
-    # so no file-handle / threading concerns. Crop + resize still release the
-    # GIL via PyTorch ops, so threading remains worthwhile. Memory-mapped: the
-    # tensors are read where used, not copied first (garden's 315 MB: 0.06-0.20
-    # -> 0.015 s with every map touched; EPO-LM reads the file twice).
-    depth_data = torch.load(
-        depth_file, map_location="cpu", weights_only=False, mmap=True
-    )
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Map future → image name so failures can be attributed (result()
@@ -733,8 +809,15 @@ def read_reconstruction_without_points(recon_path):
     The other files are symlinked into a temporary folder next to an empty
     ``points3D`` of the same format, so pycolmap parses them unchanged.
     """
-    ext = ".bin" if os.path.isfile(os.path.join(recon_path, "points3D.bin")) else ".txt"
-    if not os.path.isfile(os.path.join(recon_path, "points3D" + ext)):
+    if os.path.isfile(os.path.join(recon_path, "cameras.bin")) and os.path.isfile(
+        os.path.join(recon_path, "images.bin")
+    ):
+        ext = ".bin"
+    elif os.path.isfile(os.path.join(recon_path, "cameras.txt")) and os.path.isfile(
+        os.path.join(recon_path, "images.txt")
+    ):
+        ext = ".txt"
+    else:
         return pycolmap.Reconstruction(recon_path)  # let pycolmap report it
     src = os.path.abspath(recon_path)
     with tempfile.TemporaryDirectory() as tmp:

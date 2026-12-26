@@ -37,6 +37,9 @@ from epo.triton_dev.dispatch import dispatch, kernel, on_triton
 bias_relu_triton = kernel(
     "epo.triton_dev.lm_helpers.dense_features", "bias_relu_triton"
 )
+norm_to_fp16_nhwc_triton = kernel(
+    "epo.triton_dev.lm_helpers.dense_features", "norm_to_fp16_nhwc_triton"
+)
 project_store_nhwc_triton = kernel(
     "epo.triton_dev.lm_helpers.dense_features", "project_store_nhwc_triton"
 )
@@ -46,6 +49,8 @@ sample_bicubic_triton = kernel(
 
 _MODELS = {}
 _NORM_CONST = {}
+_CONV_HALF = {}
+_CUDNN_RELU_OK = {}
 _MEAN = (0.485, 0.456, 0.406)  # ImageNet normalisation (VGG-16's)
 _STD = (0.229, 0.224, 0.225)
 
@@ -72,19 +77,46 @@ class _PinnedStager:
         self.slot = 0
         self.dtype = dtype
 
-    def to_device(self, im, dev):
-        if im.dtype != self.dtype or im.numel() > self.bufs[0].numel():
-            return im.to(dev)
+    def _stage(self, n_el, shape):
+        """Acquire the next pinned staging slot and return ``(slot, view)``."""
         s = self.slot
         self.slot = 1 - s
         if self.used[s]:
             self.events[s].synchronize()
-        stage = self.bufs[s][: im.numel()].view_as(im)
-        stage.copy_(im)
+        return s, self.bufs[s][:n_el].view(shape)
+
+    def _send(self, s, stage, dev):
+        """Launch an async copy from ``stage`` to ``dev`` and record its event."""
         t = stage.to(dev, non_blocking=True)
         self.events[s].record(torch.cuda.current_stream(dev))
         self.used[s] = True
         return t
+
+    def to_device(self, im, dev):
+        """Copy one CPU tensor into a pinned slot and upload asynchronously."""
+        if im.dtype != self.dtype or im.numel() > self.bufs[0].numel():
+            return im.to(dev)
+        s, stage = self._stage(im.numel(), im.shape)
+        stage.copy_(im)
+        return self._send(s, stage, dev)
+
+    def stack_to_device(self, tensors, dev):
+        """Stack equal-shape tensors onto ``dev``, staging CPU batches via pinned RAM."""
+        t0 = tensors[0]
+        if t0.device == dev:
+            return torch.stack(tensors)
+        if t0.device.type == "cpu" and len(tensors) == 1 and t0.is_pinned():
+            return t0[None].to(dev, non_blocking=True)
+        n_el = len(tensors) * t0.numel()
+        if (
+            t0.device.type != "cpu"
+            or t0.dtype != self.dtype
+            or n_el > self.bufs[0].numel()
+        ):
+            return torch.stack(tensors).to(dev)
+        s, stage = self._stage(n_el, (len(tensors), *t0.shape))
+        torch.stack(tensors, out=stage)
+        return self._send(s, stage, dev)
 
 
 def _to_float_device(im, dev, stager=None):
@@ -151,6 +183,71 @@ def _conv1_weights():
     return sd
 
 
+def _conv_half_params(conv):
+    """Cached fp16 ``channels_last`` weight and fp16 bias for ``conv``."""
+    key = (id(conv), conv.weight.data_ptr(), conv.weight.device)
+    cached = _CONV_HALF.get(key)
+    if cached is None:
+        w_h = conv.weight.detach().to(
+            dtype=torch.float16, memory_format=torch.channels_last
+        )
+        b_h = conv.bias.detach().to(dtype=torch.float16).contiguous()
+        cached = (w_h, b_h)
+        _CONV_HALF[key] = cached
+    return cached
+
+
+def _conv_relu_cudnn(conv, x):
+    """Run ``conv + bias + ReLU`` inside cuDNN on fp16 CUDA."""
+    w_h, b_h = _conv_half_params(conv)
+    try:
+        return torch.cudnn_convolution_relu(
+            x, w_h, b_h, conv.stride, conv.padding, conv.dilation, conv.groups
+        )
+    except torch.OutOfMemoryError:
+        raise
+    except RuntimeError:
+        _CUDNN_RELU_OK[x.device] = False
+        return _conv_relu(conv, x)
+
+
+def _conv_relu_fused(conv, x):
+    """Dispatch ``conv + bias + ReLU`` to cuDNN on fp16 CUDA, else ``_conv_relu``."""
+    ok = (
+        x.dtype == torch.float16
+        and torch.backends.cudnn.enabled
+        and _CUDNN_RELU_OK.get(x.device, True)
+    )
+    return dispatch(_conv_relu_cudnn, _conv_relu, conv, x, on=x, when=ok)
+
+
+def _norm_fp16_nhwc_torch(x_raw, mean, std):
+    """Torch reference for ImageNet-normalising ``(B, 3, H, W)`` to fp16 NHWC."""
+    x = x_raw.float().div_(255.0) if x_raw.dtype == torch.uint8 else x_raw.float()
+    m = torch.tensor(mean, device=x.device, dtype=torch.float32).view(1, 3, 1, 1)
+    s = torch.tensor(std, device=x.device, dtype=torch.float32).view(1, 3, 1, 1)
+    x = (x - m) / s
+    return x.to(dtype=torch.float16, memory_format=torch.channels_last)
+
+
+def _norm_fp16_nhwc(x_raw):
+    """Normalise ``(B, 3, H, W)`` uint8/float to fp16 ``channels_last``."""
+    ok = (
+        x_raw.ndim == 4
+        and x_raw.shape[1] == 3
+        and x_raw.dtype in (torch.uint8, torch.float32, torch.float16)
+    )
+    return dispatch(
+        norm_to_fp16_nhwc_triton,
+        _norm_fp16_nhwc_torch,
+        x_raw,
+        _MEAN,
+        _STD,
+        on=x_raw,
+        when=ok,
+    )
+
+
 def _conv_relu(conv, x):
     """``relu(conv(x))`` of one ``nn.Conv2d`` under the caller's autocast:
     cuDNN's convolution as the module calls it minus the bias (PyTorch adds
@@ -204,17 +301,28 @@ def _project_conv(out, U_cast, proj_bias=None):
     return (p / n[..., None]).half()
 
 
-def _project_into(model, image, U_cast, maps, idx_t, idx_int, proj_bias=None):
-    """Run ``conv1_1 -> conv1_2`` on one ``(3, H, W)`` float image on CUDA and
-    project directly into ``maps[idx_int, :H, :W]``.
+def _project_into(
+    model, image, U_cast, maps, idx_t, idx_int, proj_bias=None, dev=None, stager=None
+):
+    """Run ``conv1_1 -> conv1_2`` on one ``(3, H, W)`` uint8/float image on CUDA
+    and project directly into ``maps[idx_int, :H, :W]``.
     """
-    mean, std = _norm_consts(image.device, image.dtype)
-    x = ((image - mean) / std)[None].to(memory_format=torch.channels_last)
+    dst = image.device if dev is None else dev
+    if image.device == dst:
+        t = image
+    elif stager is not None and dst.type == "cuda" and image.device.type == "cpu":
+        t = stager.to_device(image, dst)
+    else:
+        t = image.to(dst)
+    x = _norm_fp16_nhwc(t[None])
+    del t
     with torch.autocast("cuda", dtype=torch.float16):
-        h = _conv_relu(model[0], x)
+        h = _conv_relu_fused(model[0], x)
         del x
         c2 = model[2]
-        y = F.conv2d(h, c2.weight, None, c2.stride, c2.padding, c2.dilation, c2.groups)
+        use_h = on_triton(h, h.dtype == torch.float16)
+        w2 = _conv_half_params(c2)[0] if use_h else c2.weight
+        y = F.conv2d(h, w2, None, c2.stride, c2.padding, c2.dilation, c2.groups)
         del h
     can_fuse = (
         y.dtype == torch.float16
@@ -455,27 +563,28 @@ def project_feature_images(
         torch.arange(n, device=dev, dtype=torch.int64) if dev.type == "cuda" else None
     )
     for i, im in enumerate(images):
-        im_dev = _to_float_device(im, dev, stager)
-        H, W = int(im_dev.shape[-2]), int(im_dev.shape[-1])
+        H, W = int(im.shape[-2]), int(im.shape[-1])
         if dev.type == "cuda":
             _project_into(
                 model,
-                im_dev,
+                im,
                 U_cast,
                 maps,
                 idx_all[i : i + 1],
                 i,
                 proj_bias=proj_bias,
+                dev=dev,
+                stager=stager,
             )
         else:
-            p = _projected(model, im_dev, U_cast, proj_bias=proj_bias)
-            maps[i, :H, :W] = p
+            im_dev = _to_float_device(im, dev, stager)
+            maps[i, :H, :W] = _projected(model, im_dev, U_cast, proj_bias=proj_bias)
+            del im_dev
         if replicate_pad and H > 0 and W > 0:
             if W < Wc:
                 maps[i, :H, W:] = maps[i, :H, W - 1 : W]
             if H < Hc:
                 maps[i, H:, :] = maps[i, H - 1 : H, :]
-        del im_dev
     return maps, hw
 
 

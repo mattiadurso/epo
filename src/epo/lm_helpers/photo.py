@@ -29,6 +29,7 @@ from types import MappingProxyType
 
 import torch
 
+from epo.lm_helpers.config import PHOTOMETRIC as PHOTOMETRIC
 from epo.lm_helpers.residuals import _reproject_rows, sample_dt_with_corners
 from epo.lm_helpers.rotations import quat_to_rotmat
 from epo.lm_helpers.system import (
@@ -41,20 +42,6 @@ from epo.lm_helpers.system import (
 )
 from epo.lm_helpers.tangent import lookup_site
 from epo.triton_dev.dispatch import on_triton
-
-# forward(photometric=True) settings. Read-only.
-# "weight": None, a key of WEIGHTS or a ``(power, floor)`` pair: the lanes' cost
-# weight from the match.
-PHOTOMETRIC = MappingProxyType(
-    {
-        "half": 8,
-        "search": 0.75,
-        "step": 0.1,
-        "ncc_min": 0.6,
-        "block": 1 << 20,
-        "weight": "half",
-    }
-)
 
 # Per-lane cost weight ``peak^power`` where the shift is used, ``floor`` where
 # the lane has a site but no usable match (1 elsewhere): ``(power, floor)``.

@@ -41,6 +41,7 @@ def _cost_kernel(  # noqa: PLR0913
     FEAT: tl.constexpr, C: tl.constexpr, HAS_LIST: tl.constexpr,
     HAS_EW: tl.constexpr, PHOTO: tl.constexpr, PHOTO_W: tl.constexpr,
     HAS_RAY: tl.constexpr = False, WRITE_H: tl.constexpr = False,
+    ROW_SRC: tl.constexpr = False,  # srcf indexed by row (M, P, C), not image (N, P, C)
 ):  # fmt: skip
     """Per-row clamped-Huber cost (per block) and valid-edge count.
 
@@ -139,7 +140,7 @@ def _cost_kernel(  # noqa: PLR0913
             valid, rho, l11, l21, r1, l22, r2 = _sample_feat(
                 maps_ptr, srcf_ptr, ftgt, tl.load(fsc_ptr + 2 * row),
                 tl.load(fsc_ptr + 2 * row + 1), tl.load(fcut_ptr + row), 1.0,
-                src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
+                row if ROW_SRC else src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
             )  # fmt: skip
             hmask = p < P
             h0 = row64 * P + p
@@ -161,8 +162,8 @@ def _cost_kernel(  # noqa: PLR0913
         else:
             valid, n2 = _sample_feat_n2(
                 maps_ptr, srcf_ptr, ftgt, tl.load(fsc_ptr + 2 * row),
-                tl.load(fsc_ptr + 2 * row + 1), src, p, P, u, v, valid,
-                Hf, Wf, C, BLOCK_P,
+                tl.load(fsc_ptr + 2 * row + 1), row if ROW_SRC else src, p, P, u, v,
+                valid, Hf, Wf, C, BLOCK_P,
             )  # fmt: skip
             cutoff = tl.load(fcut_ptr + row)
             c2 = cutoff * cutoff
@@ -225,6 +226,7 @@ def _cost_feat_csr_kernel(  # noqa: PLR0913
     ray_x_ptr, ray_y_ptr, ray_v_ptr, hbuf_ptr, NNZ,
     BLOCK_P: tl.constexpr, HAS_K2: tl.constexpr, C: tl.constexpr,
     HAS_RAY: tl.constexpr = False, WRITE_H: tl.constexpr = False,
+    ROW_SRC: tl.constexpr = False,  # srcf indexed by row (M, P, C), not image (N, P, C)
 ):  # fmt: skip
     """Target-major flat-CSR featuremetric cost kernel with optional M2 handoff.
 
@@ -289,7 +291,7 @@ def _cost_feat_csr_kernel(  # noqa: PLR0913
         valid, rho, l11, l21, r1, l22, r2 = _sample_feat(
             maps_ptr, srcf_ptr, ftgt, tl.load(fsc_ptr + 2 * row),
             tl.load(fsc_ptr + 2 * row + 1), tl.load(fcut_ptr + row), 1.0,
-            src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
+            row if ROW_SRC else src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
         )  # fmt: skip
         nnz64 = NNZ.to(tl.int64)
         if hbuf_ptr.dtype.element_ty == tl.float16:
@@ -306,7 +308,7 @@ def _cost_feat_csr_kernel(  # noqa: PLR0913
     else:
         valid, n2 = _sample_feat_n2(
             maps_ptr, srcf_ptr, ftgt, tl.load(fsc_ptr + 2 * row),
-            tl.load(fsc_ptr + 2 * row + 1), src, p, P, u, v, valid,
+            tl.load(fsc_ptr + 2 * row + 1), row if ROW_SRC else src, p, P, u, v, valid,
             Hf, Wf, C, BLOCK_P,
         )  # fmt: skip
         cutoff = tl.load(fcut_ptr + row)
@@ -443,7 +445,8 @@ def lm_rows_cost_triton(  # noqa: PLR0913
             (``None``: the field residual, compiled without it).
         feat: the featuremetric term's inputs (``None``: the field residual):
             ``maps (N, Hf, Wf, C)`` channel-last maps (``C`` a power of two),
-            ``src (N, P, C)`` the edges' reference features, ``tgt (m,)``
+            ``src (N, P, C)`` (or ``(M, P, C)`` with ``row_src=True``) the
+            edges' reference features, ``tgt (m,)``
             int32 map of each row (``-1``: no map, no valid edge), ``scale
             (m, 2)`` map over working frame per axis, the Tukey ``cutoff``
             and ``list`` (``None``: every edge; else each row scores only
@@ -459,8 +462,8 @@ def lm_rows_cost_triton(  # noqa: PLR0913
             1, compiled without it). The valid count stays unweighted.
         ph: ``(m, P)`` per-lane photometric shift of the tangent residual
             (``lm_helpers.photo``; ``None``: none, compiled without it).
-        pw: ``(m, P)`` per-lane weight of the field term's Huber cost from
-            the photometric match (``lm_helpers.photo``; ``None``: 1).
+        pw: ``(m, P)`` per-lane weight of the field term's Huber cost
+            (photometric float32 or visibility uint8; ``None``: 1).
 
     Returns:
         ``(cost_rows (m,), n_valid (m,) int32)``.
@@ -498,6 +501,7 @@ def lm_rows_cost_triton(  # noqa: PLR0913
     asps_c, aspt_c = _aspect(asp_s, alpha_s), _aspect(asp_t, alpha_t)
     fargs = _feat_args(feat, alpha_s)
     rx, ry, rv, has_ray = _ray_args(feat, common[0], common[3])
+    row_src = bool(feat is not None and feat.get("row_src", False))
     if use_csr:
         tile_row, tile_off, row_t0, row_t1, total_t = _cost_csr_tile_plan(
             lst, order, order_c, m, block_p
@@ -526,7 +530,8 @@ def lm_rows_cost_triton(  # noqa: PLR0913
                     rho_t, cnt, fargs[0], fargs[1], fargs[2], fargs[3], fargs[7],
                     fargs[8], fargs[9], P, min_depth, rx, ry, rv, hbuf_arg, nnz,
                     BLOCK_P=block_p, HAS_K2=k2_s is not None, C=feat_c,
-                    HAS_RAY=has_ray, WRITE_H=write_h, num_stages=1, num_warps=num_warps,
+                    HAS_RAY=has_ray, WRITE_H=write_h, ROW_SRC=row_src,
+                    num_stages=1, num_warps=num_warps,
                 )  # fmt: skip
                 _seg_sum_1d_kernel[(m,)](rho_t, row_t0, row_t1, rho, num_warps=1)
         cut = feat["cutoff"]
@@ -578,7 +583,7 @@ def lm_rows_cost_triton(  # noqa: PLR0913
                 FEAT=feat is not None, C=feat_c, HAS_LIST=_feat_list(feat),
                 HAS_EW=ew is not None, PHOTO=ph is not None,
                 PHOTO_W=pw is not None, HAS_RAY=has_ray, WRITE_H=write_h,
-                num_warps=num_warps, **launch_kw,
+                ROW_SRC=row_src, num_warps=num_warps, **launch_kw,
             )  # fmt: skip
     if partials:
         return rho, cnt
@@ -606,6 +611,7 @@ def _feat_norms_kernel(  # noqa: PLR0913
     norm_ptr, valid_ptr, ray_x_ptr, ray_y_ptr, ray_v_ptr,
     BLOCK_P: tl.constexpr, HAS_K2: tl.constexpr, HAS_LIVE: tl.constexpr,
     C: tl.constexpr, HAS_LIST: tl.constexpr, HAS_RAY: tl.constexpr = False,
+    ROW_SRC: tl.constexpr = False,
 ):  # fmt: skip
     """Per-row featuremetric residual norms and validity mask.
 
@@ -671,7 +677,7 @@ def _feat_norms_kernel(  # noqa: PLR0913
         )  # fmt: skip
     ok, norm = _sample_feat_norm(
         maps_ptr, srcf_ptr, ftgt, tl.load(fsc_ptr + 2 * row),
-        tl.load(fsc_ptr + 2 * row + 1), src, p, P, u, v, valid,
+        tl.load(fsc_ptr + 2 * row + 1), row if ROW_SRC else src, p, P, u, v, valid,
         Hf, Wf, C, BLOCK_P,
     )  # fmt: skip
     s_mask = slot < L
@@ -720,6 +726,7 @@ def lm_feat_norms_triton(  # noqa: PLR0913
     live_arg = src if live is None else live
     fargs = _feat_args(feat, alpha_s)
     rx, ry, rv, has_ray = _ray_args(feat, common[0], common[3])
+    row_src = bool(feat is not None and feat.get("row_src", False))
     with torch.cuda.device(dev):
         for row0 in range(0, m, 65532):
             nm = min(65532, m - row0)
@@ -728,6 +735,6 @@ def lm_feat_norms_triton(  # noqa: PLR0913
                 order_c[row0 : row0 + nm], *fargs, P, L, min_depth, norms, valid,
                 rx, ry, rv, BLOCK_P=block_p, HAS_K2=k2_s is not None,
                 HAS_LIVE=live is not None, C=feat_c, HAS_LIST=_feat_list(feat),
-                HAS_RAY=has_ray, num_stages=1, num_warps=num_warps,
+                HAS_RAY=has_ray, ROW_SRC=row_src, num_stages=1, num_warps=num_warps,
             )  # fmt: skip
     return norms, valid

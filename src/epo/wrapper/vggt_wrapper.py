@@ -330,7 +330,7 @@ class VGGTWrapper(BaseWrapper):
         max_images: int = 150,
         use_ba: bool = False,
         save_depth: bool = True,
-        save: bool = True,
+        save: bool | str = True,
         # BA-specific parameters
         max_reproj_error: float = 10.0,
         shared_camera: bool = False,
@@ -343,6 +343,8 @@ class VGGTWrapper(BaseWrapper):
         conf_thres_value: float = 2.5,
         max_points_for_colmap: int = 100_000,
         build_ff_data: bool = True,
+        intrinsics: dict | None = None,
+        prefetch_sizes: tuple[int, ...] = (),
     ):
         """Run VGGT reconstruction on images and save results.
 
@@ -367,6 +369,12 @@ class VGGTWrapper(BaseWrapper):
             conf_thres_value: Confidence threshold for depth filtering (without BA).
             max_points_for_colmap: Maximum 3D points for COLMAP (without BA).
             build_ff_data: Whether to build feed-forward data for EPO-LM.
+            intrinsics: The known ``3x3`` calibration of every image, in its
+                own pixels, by relative image path: the poses and depth are
+                then solved again for it (:meth:`_fit_calibration`). Only
+                supported with ``use_ba=False``.
+            prefetch_sizes: Optional ``(working_size, *also_sizes)`` resized
+                from the same decode on background CPU threads.
         """
         if not use_ba:
             return super().forward(
@@ -378,6 +386,13 @@ class VGGTWrapper(BaseWrapper):
                 conf_thres_value=conf_thres_value,
                 max_points_for_colmap=max_points_for_colmap,
                 build_ff_data=build_ff_data,
+                intrinsics=intrinsics,
+                prefetch_sizes=prefetch_sizes,
+            )
+        if intrinsics is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__}.forward(use_ba=True) does not support "
+                "known intrinsics; use use_ba=False"
             )
         if self.model is None:
             self.__init__(self.model_path)

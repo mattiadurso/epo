@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import pytest
 import torch
 
-from epo.epolm import EPOLM
+from epo.epolm import _INTRINSICS_FROM, EPOLM
 from epo.helpers.reprojection import filter_pairs_by_forward_projection
 from epo.lm_helpers import build_rows, rotmat_to_quat
 
@@ -43,7 +43,6 @@ def _shell(image_cam=(0, 0, 0, 0, 0, 0, 1, 1)):
     lm._lm_ext = False
     lm._intr_act = dict.fromkeys(("f", "k1", "k2", "cx", "cy"), False)
     lm._intr_act["f"] = True
-    lm.depth_mode = "pixel"
     lm._pair_w = None  # every pair weighs 1
     lm._fixed_poses = False  # forward's fixed_poses
     lm.set_fixed_images(None)
@@ -113,7 +112,7 @@ def test_active_mask_freezes_the_map_and_its_camera():
     lm = _shell()
     lm.set_fixed_images(list(range(2, N_IMG)))  # images 0, 1 are queries
     lm.set_pairs(None)
-    act = lm._active_mask(depth=True, fix_first_pose=True)
+    act = lm._active_mask()
     pose = act[: lm._n_pose].view(-1, 6)
     assert bool(pose[:2].all()) and not bool(pose[2:].any())
     # Camera 0 is shared with the map, camera 1 belongs to the map alone.
@@ -121,9 +120,7 @@ def test_active_mask_freezes_the_map_and_its_camera():
     lm2 = _shell(image_cam=(1, 1, 0, 0, 0, 0, 0, 0))  # queries own camera 1
     lm2.set_fixed_images(list(range(2, N_IMG)))
     lm2.set_pairs(None)
-    cam = lm2._active_mask(depth=True, fix_first_pose=True)[
-        lm2._n_pose : lm2.n_cam_params
-    ]
+    cam = lm2._active_mask()[lm2._n_pose : lm2.n_cam_params]
     assert not bool(cam[0]) and bool(cam[1])
 
 
@@ -132,7 +129,7 @@ def test_held_out_images_do_not_fix_the_gauge():
     lm = _shell()
     lm.set_fixed_images(None, dropped=[0, 1])
     lm.set_pairs(None)
-    pose = lm._active_mask(depth=True, fix_first_pose=True)[: lm._n_pose].view(-1, 6)
+    pose = lm._active_mask()[: lm._n_pose].view(-1, 6)
     assert not bool(pose[:2].any())  # held out: frozen
     assert not bool(pose[2].any())  # first image in the system: gauge pin
     assert bool(pose[3:].all())
@@ -363,22 +360,19 @@ if __name__ == "__main__":
 
 
 def test_intrinsics_from_holds_the_camera_in_the_first_coarse_stage():
-    """``intrinsics_from=1``: the 25 px stage moves the poses only, the 10 px one the camera too."""
+    """``_INTRINSICS_FROM == 1``: the 25 px stage moves poses only, 10 px the camera too."""
+    assert _INTRINSICS_FROM == 1
     lm = _shell()
     lm.set_pairs(None)
     lm._smooth_Q = None
     seen = []
 
     def run_stage(params, clamp, stage, step, iters, auc, **o):
-        cam = lm._active_mask(depth=False, fix_first_pose=True)[
-            lm._n_pose : lm.n_cam_params
-        ]
+        cam = lm._active_mask()[lm._n_pose : lm.n_cam_params]
         seen.append(bool(cam.any()))
         return params, step + 1, 0.0
 
     lm._run_stage = run_stage
-    for start, expect in ((1, [False, True]), (0, [True, True])):
-        lm._intr_from, seen[:] = start, []
-        lm._coarse_start({}, (25.0, 10.0), False, 0, (10, 10, 10), (None,), {})
-        assert seen == expect
-        assert not lm._hold_intr  # nothing left held after the stages
+    lm._coarse_start({}, (25.0, 10.0), False, 0, (10, 10, 10), (None,), {})
+    assert seen == [False, True]
+    assert not lm._hold_intr  # nothing left held after the stages

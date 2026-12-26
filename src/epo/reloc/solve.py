@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from epo.epolm import _LOCALIZATION_SOLVER, EPOLM, ORIENTED
+from epo.epolm import EPOLM, SolverConfig
 from epo.lm_helpers import rotmat_to_quat
 from epo.reloc.gauge import ransac_gauge, to_world
 
@@ -24,18 +24,6 @@ BUILD = dict(
     single_camera_per_folder=False, warm_start_steps=0, canonical_frame=False,
     f={"value": None, "optim": False}, cx={"value": None, "optim": False},
     cy={"value": None, "optim": False},
-)  # fmt: skip
-# The map's depth fit: its cameras held, at most 4 LM iterations a stage.
-MAP_STAGE = dict(
-    clamp_max=(10.0, 3.0), huber_delta=0.5, max_num_iterations=4,
-    max_pairs=None, photometric=False, restart_last=0,
-)  # fmt: skip
-# The query's solve: pose, then pose and depth in the 3 px stage, on oriented
-# fields after the mutual check, as offline.
-QUERY_STAGE = dict(
-    query_depth=True, schedule="depth_last", clamp_max=(10.0, 3.0),
-    huber_delta=0.5, max_pairs=None, photometric=False, restart_last=0,
-    oriented=dict(ORIENTED), mutual_check=True,
 )  # fmt: skip
 # The featuremetric stage in one pass, cut at the median residual.
 FEATURE_STAGE = {"scale_q": 0.5}
@@ -131,10 +119,7 @@ def _pair(epo, map_names, query, raw):
     """Fit the map's depth, re-anchor the query and pair it with the map."""
     known_pairs = [p for p in epo.viewgraph if query not in p]
     if known_pairs:
-        epo(
-            fixed_poses=True, schedule="joint", dropped_images=[query],
-            **{**_LOCALIZATION_SOLVER, **MAP_STAGE},
-        )  # fmt: skip
+        epo(SolverConfig.reloc_map(), fixed_poses=True, dropped_images=[query])
     raw = torch.as_tensor(raw).to(epo.lm_params["t"])
     start = {"q": rotmat_to_quat(raw[:, :, :3]), "t": raw[:, :, 3]}
     epo.reanchor_queries([query], start, k=3)
@@ -209,9 +194,11 @@ def solve_query(
     if pairs < max(min_pairs, 1):
         return Solve(world[k], inl, pairs, False)
     epo(
-        fixed_images=map_names, feature_stage=FEATURE_STAGE,
-        **{**_LOCALIZATION_SOLVER, **QUERY_STAGE},
-    )  # fmt: skip
+        SolverConfig.reloc_query(),
+        fixed_images=map_names,
+        query_depth=True,
+        feature_stage=FEATURE_STAGE,
+    )
     if relaxed and not _verified(epo, map_names, query):
         return Solve(world[k], inl, pairs, False)
     return Solve(_read_pose(epo, query), inl, pairs, True)

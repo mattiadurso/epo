@@ -118,7 +118,6 @@ def _boost_shell(edge_boost, boost_names=None):
     if boost_names is not None:
         lm._boost_names = list(boost_names)
     lm.z_lr, lm.max_num_iterations, lm.warmup_steps = 5e-3, 100, 25
-    lm.depth_mode = "pixel"
     lm.sampled_depth = DepthModule(
         lm.image_id_map, torch.ones(2, 1), grad=False, device="cpu"
     )

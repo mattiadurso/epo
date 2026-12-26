@@ -411,7 +411,7 @@ def test_solve_schur_triton_matches_torch_and_cuda_graph():
     try:
         for prec, rtol, atol in (("highest", 1e-5, 1e-5), ("high", 3e-3, 1e-4)):
             torch.set_float32_matmul_precision(prec)
-            # Torch reference via backend flag (also tests lm_backend="torch" bypass).
+            # Torch reference via triton=False bypass.
             land_torch = dict(land, plans={}, triton=False)
             dc_r, dl_r, own_r = smod.solve_schur(
                 H, g, land_torch, 1e-2, idx, split=True

@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 from scipy.spatial.transform import Rotation, Slerp
 
-from epo.epolm import EPOLM
+from epo.epolm import EPOLM, SolverConfig
 from epo.helpers import load as image_load
 from epo.online_loop import (
     CLSHook,
@@ -67,13 +67,7 @@ EPO_KWARGS = dict(
 # EPO-LM options of every solve: no depth field, no restart of the last stage, hard mutual check,
 # unweighted 0.5 px photometric search, and uniform line-search scaling of the joint depth step
 # (avoids compounding depth shrink across chained sliding windows).
-EPO_FORWARD = dict(
-    depth_field=None,
-    restart_last=0,
-    mutual_check={"soft": False},
-    photometric={"half": 8, "search": 0.5, "step": 0.1, "ncc_min": 0.6, "weight": None},
-    split_depth_step=False,
-)
+ONLINE_CONFIG = SolverConfig.online()
 
 
 # ----------------------------------------------------------------------------
@@ -638,8 +632,7 @@ class WeakKeyframes:
     def probe(self, epo, fixed_images, max_pairs: int) -> list:
         """Judge the solve's new free images; returns the ones to drop from it (now weak)."""
         epo.set_fixed_images(fixed_images, None, True)
-        epo.set_depth_mode("pixel")
-        epo.set_pairs(max_pairs, "balanced")
+        epo.set_pairs(max_pairs)
         _, H, _, _ = epo._evaluate(
             epo.lm_params, True, self.clamp, 0.5, 512, landmarks=False
         )
@@ -697,14 +690,14 @@ def free_failed_solve() -> None:
     torch.cuda.empty_cache()
 
 
-def run_epo(epo, weak: WeakKeyframes, **forward) -> None:
+def run_epo(
+    epo, weak: WeakKeyframes, config: SolverConfig = ONLINE_CONFIG, **forward
+) -> None:
     """One EPO-LM solve with the pipeline's options and the weak-keyframe probe."""
-    dropped = weak.probe(
-        epo, forward.get("fixed_images"), forward.get("max_pairs", 4096)
-    )
+    dropped = weak.probe(epo, forward.get("fixed_images"), config.max_pairs)
     if dropped:
         forward["dropped_images"] = dropped
-    epo(**EPO_FORWARD, **forward)
+    epo(config, **forward)
 
 
 def epo_solve(entries: dict, camera, device: str, pairs: int, weak: WeakKeyframes, fixed: list | None = None,
@@ -734,21 +727,24 @@ def epo_solve(entries: dict, camera, device: str, pairs: int, weak: WeakKeyframe
     kwargs = dict(EPO_KWARGS, max_viewgraph_pairs=int(pairs))
     epo = EPOLM.from_ff({k: entries[k] for k in used}, device=device, camera_model="RADIAL",
                         **camera_kwargs(camera, optim=fixed is None), **kwargs)  # fmt: skip
-    forward = dict(max_pairs=int(pairs))
+    overrides = {"max_pairs": int(pairs)}
+    forward = {}
     if fixed is not None:
-        forward.update(fixed_images=list(fixed), fine_edges=None)
+        forward["fixed_images"] = list(fixed)
+        overrides["fine_edges"] = None
     if tight:
-        forward["clamp_max"] = (3.0,)
+        overrides["clamp_max"] = (3.0,)
+    cfg = ONLINE_CONFIG.replace(**overrides)
     if retry_weak and fixed is None:
         if weak.probe(
-            epo, None, forward["max_pairs"]
+            epo, None, cfg.max_pairs
         ):  # judged weak just now: in weak.keys, held out below
             del epo
             torch.cuda.empty_cache()
             return epo_solve(entries, camera, device, pairs, weak, None, tight)
-        epo(**EPO_FORWARD, **forward)
+        epo(cfg, **forward)
     else:
-        run_epo(epo, weak, **forward)
+        run_epo(epo, weak, cfg, **forward)
     poses, cam, factor = (
         read_poses(epo, used),
         read_camera(epo),

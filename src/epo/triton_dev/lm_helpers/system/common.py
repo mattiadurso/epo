@@ -991,8 +991,9 @@ def _sample_feat(  # noqa: PLR0913
     f = acc / n[:, None]
     gx = (acc_x - f * tl.sum(f * acc_x, axis=1)[:, None]) / n[:, None] * sx
     gy = (acc_y - f * tl.sum(f * acc_y, axis=1)[:, None]) / n[:, None] * sy
-    sbase = (src * P + p).to(tl.int64) * C
+    sbase = (src.to(tl.int64) * P + p.to(tl.int64)) * C
     ref = tl.load(srcf_ptr + sbase[:, None] + c[None, :], mask=ok[:, None], other=0.0)
+    ref = ref.to(tl.float32)
     r = f - ref
     fin_r = (
         tl.sum(
@@ -1088,8 +1089,9 @@ def _sample_feat_n2(  # noqa: PLR0913
             acc += (wy * wx)[:, None] * t
     n = tl.maximum(tl.sqrt(tl.sum(acc * acc, axis=1)), 1e-8)
     f = acc / n[:, None]
-    sbase = (src * P + p).to(tl.int64) * C
+    sbase = (src.to(tl.int64) * P + p.to(tl.int64)) * C
     ref = tl.load(srcf_ptr + sbase[:, None] + c[None, :], mask=ok[:, None], other=0.0)
+    ref = ref.to(tl.float32)
     r = f - ref
     fin_r = tl.sum(((r != r) | (tl.abs(r) >= float("inf"))).to(tl.int32), axis=1) == 0
     ok = ok & fin_r
@@ -1146,7 +1148,8 @@ def _feat_args(feat, alpha):
     """Pointer and scalar arguments of the featuremetric term, in their
     declared order (``maps, srcf, ftgt, fscale, fidx, fnidx, K, fcut, Hf,
     Wf``); without it, unread placeholders. ``feat``: dict ``maps (N, Hf,
-    Wf, C)``, ``src (N, P, C)`` reference features, ``tgt (m,)`` int32 map
+    Wf, C)``, ``src (N, P, C)`` (or ``(M, P, C)`` with ``row_src=True``)
+    reference features, ``tgt (m,)`` int32 map
     per row (``-1``: none), ``scale (m, 2)`` map over working frame, the
     Tukey ``cutoff`` (float scalar or 1-D ``(m,)`` float32 device buffer) and
     ``list`` (``None``: every edge; else the rows' edge lists ``idx (m, K)``

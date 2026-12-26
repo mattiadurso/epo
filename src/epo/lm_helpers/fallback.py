@@ -371,6 +371,25 @@ def _plain(value):
     return value is None or isinstance(value, bool | int | float | str)
 
 
+def _remap_ctor_cameras(ctor, epo):
+    """Remap per-camera intrinsic dicts to ``to_colmap``'s exported camera ids."""
+    if getattr(epo, "single_camera_per_folder", True):
+        return ctor
+    idx = getattr(getattr(epo, "intrinsics", None), "image_to_tensor_idx", None)
+    if not isinstance(idx, dict):
+        return ctor
+    remap = {k: str(v) for k, v in idx.items()}
+    out = dict(ctor)
+    for name in ("f", "cx", "cy", "k1", "k2"):
+        spec = out.get(name)
+        if isinstance(spec, dict) and isinstance(spec.get("value"), dict):
+            out[name] = {
+                **spec,
+                "value": {remap.get(k, k): v for k, v in spec["value"].items()},
+            }
+    return out
+
+
 def _release_gpu(epo):
     """Drop what ``epo`` holds on the GPU: every tensor attribute, every dict
     or list attribute (the per-image dicts, the rows, the fields; nested
@@ -407,6 +426,7 @@ def run(
     forward_kwargs=None,
     cuda_id=0,
     verbose=False,
+    config=None,
 ):
     """The fallback on a finished EPO-LM run.
 
@@ -419,11 +439,13 @@ def run(
         model: the ``wrapper`` model for the pass (the one the start came from).
         omega: ``forward(images_dir, out_dir)`` of a resident model; loaded
             from ``model`` when ``None`` (about 1 s).
-        forward_kwargs: the second run's ``forward`` kwargs (the first run's).
-            With ``feature_stage`` in them, the decision is made on the first
-            run's state before that stage (``epo._pre_feature``).
+        forward_kwargs: the second run's runtime ``forward`` kwargs (the first
+            run's). With ``feature_stage`` in them, the decision is made on the
+            first run's state before that stage (``epo._pre_feature``).
         cuda_id: device of a model loaded here.
         verbose: print what the fallback did.
+        config: optional :class:`SolverConfig` (or mapping/TOML path) for the
+            second run's :meth:`EPOLM.forward`.
 
     Returns:
         ``(epo, info)``: the second run's :class:`EPOLM` when the fallback
@@ -488,9 +510,11 @@ def run(
     if rot < INERT_ROT and mv / sp < INERT_C:
         info.update(outcome="inert", secs=time.perf_counter() - t0)
         return epo, info
-    if not isinstance(depths, str):
+    if not isinstance(depths, str | os.PathLike):
         torch.save(depths, os.path.join(work_dir, "input_depths.pth"))
         depths = os.path.join(work_dir, "input_depths.pth")
+    else:
+        depths = os.fspath(depths)
     start = os.path.join(work_dir, "start")
     moved = set(block) | (set(anchors) - set(inl))
     info["depths_replaced"] = write_start(
@@ -502,7 +526,8 @@ def run(
             f"(anchors {len(inl)}/{len(anchors)}); EPO-LM again from the spliced start"
         )
     t2 = time.perf_counter()
-    ctor = dict(epo._ctor)  # read before the release, which clears every dict attribute
+    # Read before the release, which clears every dict attribute.
+    ctor = _remap_ctor_cameras(dict(epo._ctor), epo)
     _release_gpu(
         epo
     )  # the second instance needs the first one's memory (bridge at 1536 px: OOM otherwise)
@@ -510,7 +535,10 @@ def run(
         reconstruction_path=start, images_path=images_path,
         depths_path=os.path.join(start, "depths.pth"), **ctor,
     )  # fmt: skip
-    new(**(forward_kwargs or {}))
+    if config is None:
+        new(**(forward_kwargs or {}))
+    else:
+        new(config, **(forward_kwargs or {}))
     info.update(
         outcome="re-run",
         t_second=time.perf_counter() - t2,

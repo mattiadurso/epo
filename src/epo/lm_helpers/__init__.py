@@ -14,6 +14,7 @@ Only :class:`epo.EPOLM` is expected to use all of them; the names below
 are the public surface.
 """
 
+from epo.lm_helpers.config import SolverConfig
 from epo.lm_helpers.depth import make_depth_module
 from epo.lm_helpers.layout import A_COL, N_CAM_LOCAL, N_IMG_LOCAL, N_LOCAL
 from epo.lm_helpers.residuals import lm_row_blocks, lm_row_terms, sample_dt_with_grad
@@ -33,6 +34,7 @@ __all__ = [
     "N_CAM_LOCAL",
     "N_IMG_LOCAL",
     "N_LOCAL",
+    "SolverConfig",
     "build_rows",
     "lm_row_blocks",
     "lm_row_terms",

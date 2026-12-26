@@ -440,7 +440,7 @@ def _residual_terms(
     rho = torch.where(valid, rho, torch.zeros_like(rho))
     if ew is not None:  # the soft mutual check's per-edge weight
         rho = rho * ew
-    if pw is not None:  # the photometric match's per-lane weight
+    if pw is not None:  # per-lane cost weight (photometric or visibility)
         rho = rho * pw
     cost_rows = rho.sum(1) * inv_n
 

@@ -1,4 +1,4 @@
-"""``forward(fine_edges=...)``: edge re-extraction and greyscale storage.
+"""``SolverConfig(fine_edges=...)``: edge re-extraction and greyscale storage.
 
 The re-extraction must leave the object as a fresh one built with the finer
 detector would be (same edges, padding, distance fields and sampled depth),
@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 import epo.epolm as epo_lm
-from epo.epolm import EPOLM, ORIENTED
+from epo.epolm import EDGE_GATE, EPOLM, ORIENTED, SolverConfig
 from epo.extractors.canny import CannyEdgeDetector
 from epo.lm_helpers import edges
 from epo.lm_helpers.edges import FineGrey, reextract_edges
@@ -64,7 +64,7 @@ def _shell(detector_params, device="cpu", images=None):
         data["depth"] = data["depth"].to(device)
     lm.image_id_map = {n: i for i, n in enumerate(sorted(lm.images))}
     lm.z_lr, lm.max_num_iterations, lm.warmup_steps = 5e-3, 100, 25
-    lm.depth_mode = "pixel"
+    lm._rows = {"src": torch.zeros(2)}
     ones = torch.ones(N_IMG, 1)
     lm.sampled_depth = DepthModule(lm.image_id_map, ones, grad=False, device=device)
     lm._extract_edges()
@@ -76,13 +76,11 @@ def _stacked(lm, key):
     return torch.stack([lm.images[n][key] for n in sorted(lm.images)])
 
 
-@pytest.mark.parametrize("releasing", [False, True])
-def test_compaction_moves_every_per_edge_tensor_alike(releasing):
+def test_compaction_moves_every_per_edge_tensor_alike():
     """``_compact_edges``: each image's kept edges first, in order, every
-    per-edge tensor (edges, validity, depth, ``a``, the last drops, the
-    oriented normals and per-row bins, the per-image copies) moved alike;
-    the count cut to the largest kept count, padded to 16. With a release
-    pending the dropped edges stay, and the release brings them back."""
+    per-edge tensor (edges, validity, depth, ``a``, the oriented normals and
+    per-row bins, the per-image copies) moved alike; the count cut to the
+    largest kept count, padded to 16."""
     lm = _shell({})
     reextract_edges(lm, FINE)
     N, P = lm.pad_masks.params.shape
@@ -95,14 +93,14 @@ def test_compaction_moves_every_per_edge_tensor_alike(releasing):
     src = torch.randint(0, N, (9,), generator=gen)
     bins = torch.randint(0, 8, (9, P), generator=gen).to(torch.uint8)
     normals = torch.randn(N, P, 2, generator=gen)
-    lm._rows, lm._last_drop, lm._releasing = {"src": src}, drop, releasing
+    lm._rows = {"src": src}
     lm._on = {"normals": normals, "bins": bins, "k": 8}
     before = {
         "e": lm.edges_padded.params.clone(), "z": lm.sampled_depth.depth.clone(),
         "pad": lm.pad_masks.params.clone(),
     }  # fmt: skip
     out = lm._compact_edges(lm.lm_params)
-    keep = before["pad"] | drop if releasing else before["pad"]
+    keep = before["pad"]
     n = int(keep.sum(1).max())
     assert lm.pad_masks.params.shape == (N, n + (-n % 16)) == (N, lm.max_edges)
     assert out["a"] is lm.lm_params["a"]
@@ -112,13 +110,13 @@ def test_compaction_moves_every_per_edge_tensor_alike(releasing):
         pairs = (
             (lm.edges_padded.params, before["e"]), (lm.sampled_depth.depth, before["z"]),
             (out["a"], a0), (lm._on["normals"], normals),
-            (lm.pad_masks.params, before["pad"]), (lm._last_drop, drop),
+            (lm.pad_masks.params, before["pad"]),
         )  # fmt: skip
         for new, old in pairs:
             assert torch.equal(new[i, :m], old[i, k])
-        live = int(lm._live_bound()[i])  # releasing: drops may end the row
+        live = int(lm._live_bound()[i])
         assert not lm.pad_masks.params[i, live:].any()
-        assert live == m if not releasing else live <= m
+        assert live == m
         name = sorted(lm.images)[i]
         d = lm.images[name]
         assert torch.equal(d["edges_padded"], lm.edges_padded.params[i])
@@ -126,9 +124,6 @@ def test_compaction_moves_every_per_edge_tensor_alike(releasing):
     for r in range(9):
         k = keep[src[r]].nonzero()[:, 0]
         assert torch.equal(lm._on["bins"][r, : k.shape[0]], bins[r, k])
-    if releasing:
-        lm._release(out)
-        assert int(lm.pad_masks.params.sum()) == int(pad0.sum())
 
 
 def test_bad_options_fail_up_front():
@@ -139,30 +134,20 @@ def test_bad_options_fail_up_front():
     lm.fixed_mask = torch.zeros(N_IMG, dtype=torch.bool)
     check = lm._check_last_stage_options
     for mutual in (None, True, {"tau0": 2.0}, {"tau0": 2.0, "kpar": 0.1}):
-        check("pixel", FINE, mutual)
-    check("image", None, None)
-    check("pixel", None, None, True)
-    check("pixel", None, None, False, ORIENTED)
-    bad = [
-        ("image", FINE, None),
-        ("image", None, True),
-        ("image", None, None, True),
-        ("image", None, None, False, ORIENTED),
-        ("pixel", None, False),
-        ("pixel", None, {"tau": 2.0}),
-    ]
-    for args in bad:
+        check(FINE, mutual)
+    check(None, None, ORIENTED)
+    for args in ((None, False), (None, {"tau": 2.0})):
         with pytest.raises(ValueError):
             check(*args)
     lm.fixed_mask[1] = True
     with pytest.raises(ValueError, match="fixed"):
-        check("pixel", FINE, None)
-    check("pixel", None, True)
+        check(FINE, None)
+    check(None, True)
     lm.fixed_mask[1], lm.edge_extractor = False, torch.nn.Identity()
     with pytest.raises(ValueError, match="Canny"):
-        check("pixel", FINE, None)
+        check(FINE, None)
     with pytest.raises(ValueError, match="Canny"):
-        check("pixel", None, None, False, ORIENTED)
+        check(None, None, ORIENTED)
 
 
 def test_reextraction_matches_a_fresh_extraction():
@@ -181,6 +166,18 @@ def test_reextraction_matches_a_fresh_extraction():
         lm.dt_fields.params[:, 0], _stacked(fresh, "dt_field"), rtol=0, atol=1e-5
     )
     assert torch.equal(lm.sampled_depth.depth, _stacked(fresh, "sampled_depth"))
+
+
+def test_many_rows_lower_the_fine_edge_cap(monkeypatch):
+    """rows x edges stays under the limit; the constructor's cap is kept."""
+    monkeypatch.setattr(epo_lm, "_FINE_SAMPLES", 12 * 100)
+    lm = _shell({})
+    for rows, edges_kept in ((12, 100), (2, MAX_EDGES), (24, 50)):
+        lm._rows = {"src": torch.zeros(rows)}
+        lm._reextract_fine_edges(FINE)
+        assert lm.max_edges == edges_kept
+        assert lm.edges_padded.params.shape == (N_IMG, edges_kept, 2)
+    assert lm.max_edges_points == MAX_EDGES
 
 
 def test_reextraction_shapes_and_depth_module():
@@ -421,6 +418,191 @@ def test_fine_stage_restarts_the_depth_on_the_new_edges():
     assert lm.timings["lm_compile"] == 0.75
     assert lm.timings["total_loading"] == 1.0 + lm.timings["fine_edges"]
     assert untimed >= lm.timings["fine_edges"] > 0
+
+
+def _tiered_ff():
+    """Three synthetic views with strong, medium and faint contrast rectangles."""
+    im = torch.full((3, 64, 64), 0.5)
+    im[:, 8:28, 8:28] = 0.85
+    im[:, 34:56, 8:28] = 0.575
+    im[:, 8:56, 36:58] = 0.515
+    K = torch.tensor([[60.0, 0.0, 32.0], [0.0, 60.0, 32.0], [0.0, 0.0, 1.0]])
+    ff = {}
+    for i, tx in enumerate((-0.05, 0.0, 0.05)):
+        pose = torch.eye(4)[:3]
+        pose[0, 3] = tx
+        ff[f"0/{i}.png"] = {
+            "image": im.clone(),
+            "depth": torch.full((64, 64), 2.0),
+            "pose": pose,
+            "intrinsic": K.clone(),
+        }
+    return ff
+
+
+def _build_tiered(ff, **kwargs):
+    return EPOLM.from_ff(
+        ff,
+        device="cpu",
+        warm_start_steps=0,
+        edge_boost=None,
+        min_points=1,
+        sampling_factor=2,
+        **kwargs,
+    )
+
+
+def _run_short_lm(lm, **kwargs):
+    cfg = SolverConfig(
+        clamp_max=(10.0, 3.0),
+        max_num_iterations=1,
+        mutual_check=None,
+        oriented=None,
+        tangent=None,
+        anneal=0,
+        restart_last=0,
+    ).replace(**kwargs)
+    return lm(cfg)
+
+
+def _canny_thresholds(lm):
+    c = lm.edge_extractor.canny
+    return (c.low_threshold, c.high_threshold)
+
+
+def test_short_scene_takes_halved_step_in_fine_stage_only():
+    """With ``fine_step=True``, a short scene halves thresholds in the fine stage."""
+    ff = _tiered_ff()
+    # Default EDGE_GATE leaves the extra fine half-step off.
+    lm_def = _build_tiered(ff)
+    assert "_fine_thresholds" not in lm_def._ctor
+    _run_short_lm(lm_def)
+    assert _canny_thresholds(lm_def) == (0.025, 0.05)
+    assert "fine_thresholds" not in lm_def.edge_gate_info
+
+    lm = _build_tiered(ff, edge_gate={**EDGE_GATE, "fine_step": True})
+    assert lm.edge_gate_info["triggered"] is True
+    assert lm.edge_gate_info["steps"] == 3
+    assert lm.edge_gate_info["median_after"] < EDGE_GATE["median_below"]
+    assert "fine_thresholds" not in lm.edge_gate_info
+    assert _canny_thresholds(lm) == (0.025, 0.05)
+
+    seen = []
+    orig = lm._last_stage
+
+    def record(params, step, iters, auc, opts, last, prefix=""):
+        seen.append((prefix, *_canny_thresholds(lm)))
+        return orig(params, step, iters, auc, opts, last, prefix=prefix)
+
+    lm._last_stage = record
+    _run_short_lm(lm)
+    assert seen == [("", 0.025, 0.05), ("fine_", 0.0125, 0.025)]
+    assert lm.edge_gate_info["fine_thresholds"] == (0.0125, 0.025)
+    assert lm.edge_gate_info["fine_median"] > lm.edge_gate_info["median_after"]
+    assert (
+        lm.detector_params["low_threshold"],
+        lm.detector_params["high_threshold"],
+    ) == (0.025, 0.05)
+
+
+def test_fallback_ctor_preserves_late_fine_thresholds():
+    """Rebuilding from ``_ctor`` keeps coarse at the ladder end and halves in fine."""
+    ff = _tiered_ff()
+    lm = _build_tiered(ff, edge_gate={**EDGE_GATE, "fine_step": True})
+    assert lm._ctor["edge_gate"] is None
+    assert lm._ctor["_fine_thresholds"] == (0.0125, 0.025)
+    rebuilt = EPOLM.from_ff(ff, **lm._ctor)
+    assert rebuilt.edge_gate is None and rebuilt.edge_gate_info is None
+    assert _canny_thresholds(rebuilt) == (0.025, 0.05)
+    _run_short_lm(rebuilt)
+    assert _canny_thresholds(rebuilt) == (0.0125, 0.025)
+    assert rebuilt.edge_gate_info["fine_thresholds"] == (0.0125, 0.025)
+
+
+@pytest.mark.parametrize(
+    ("median_below", "expected", "steps"),
+    [(50, (0.15, 0.20), 0), (100, (0.05, 0.10), 2)],
+)
+def test_non_short_scene_keeps_ladder_thresholds_in_fine_stage(
+    median_below, expected, steps
+):
+    """Scenes meeting ``median_below`` never take an extra fine-stage step."""
+    lm = _build_tiered(
+        _tiered_ff(),
+        edge_gate={**EDGE_GATE, "median_below": median_below, "fine_step": True},
+    )
+    assert lm.edge_gate_info["steps"] == steps
+    assert "_fine_thresholds" not in lm._ctor
+    _run_short_lm(lm)
+    assert _canny_thresholds(lm) == expected
+    assert "fine_thresholds" not in lm.edge_gate_info
+
+
+def test_late_fine_step_respects_fine_edges_overrides():
+    """``fine_edges=None`` and explicit thresholds override the late fine step."""
+    lm = _build_tiered(_tiered_ff(), edge_gate={**EDGE_GATE, "fine_step": True})
+    _run_short_lm(lm, fine_edges=None)
+    assert _canny_thresholds(lm) == (0.025, 0.05)
+    assert "fine_thresholds" not in lm.edge_gate_info
+
+    # Custom fine_edges without thresholds keeps sigma/kernel and halves thresholds.
+    lm._prepare_fine_stage({}, {"sigma": 1.0, "kernel_size": 5}, None)
+    c = lm.edge_extractor.canny
+    assert _canny_thresholds(lm) == (0.0125, 0.025)
+    assert c.sigma == (1.0, 1.0) and c.kernel_size == (5, 5)
+    assert lm.edge_gate_info["fine_thresholds"] == (0.0125, 0.025)
+
+    # Explicit thresholds in fine_edges take precedence over the gate's late step.
+    explicit = {
+        "sigma": 1.33,
+        "kernel_size": 7,
+        "low_threshold": 0.08,
+        "high_threshold": 0.12,
+    }
+    lm._prepare_fine_stage({}, explicit, None)
+    assert _canny_thresholds(lm) == (0.08, 0.12)
+    assert "fine_thresholds" not in lm.edge_gate_info
+
+
+def test_late_fine_step_respects_custom_edge_gate_and_non_canny():
+    """Custom ladders halve their own last step; opt-outs and non-Canny skip it."""
+    ff = _tiered_ff()
+    custom = _build_tiered(
+        ff,
+        edge_gate={
+            "median_below": 6000,
+            "low_threshold": 0.10,
+            "high_threshold": 0.15,
+            "steps": ((0.10, 0.15), (0.04, 0.08)),
+            "fine_step": True,
+        },
+    )
+    custom._prepare_fine_stage({}, FINE, None)
+    assert _canny_thresholds(custom) == (0.02, 0.04)
+    assert custom.edge_gate_info["fine_thresholds"] == (0.02, 0.04)
+
+    for gate, expected in (
+        (dict(EDGE_GATE), (0.025, 0.05)),
+        ({**EDGE_GATE, "fine_step": False}, (0.025, 0.05)),
+        (
+            {"median_below": 6000, "low_threshold": 0.12, "high_threshold": 0.17},
+            (0.12, 0.17),
+        ),
+        (None, (0.15, 0.20)),
+    ):
+        other = _build_tiered(ff, edge_gate=gate)
+        other._prepare_fine_stage({}, FINE, None)
+        assert _canny_thresholds(other) == expected
+        assert not (other.edge_gate_info and "fine_thresholds" in other.edge_gate_info)
+
+    shell = object.__new__(EPOLM)
+    torch.nn.Module.__init__(shell)
+    shell.device = torch.device("cpu")
+    shell.edge_extractor = torch.nn.Identity()
+    shell.edge_gate = {**EDGE_GATE, "fine_step": True}
+    shell.edge_gate_info = {"triggered": True, "steps": 3, "median_after": 100.0}
+    shell._fine_thresholds = (0.0125, 0.025)
+    assert shell._fine_gate_thresholds() is None
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@
 import pytest
 import torch
 
-from epo.epolm import EPOLM
+from epo.epolm import EPOLM, SolverConfig
 from epo.lm_helpers.dense_features import (
     dense_feature_maps,
     fit_feature_projection,
@@ -214,7 +214,7 @@ def test_level_row_target_pp_triton_matches_torch(monkeypatch, path):
                 )
             )
         H_k, g_k = _assemble(
-            rows, blocks, True, (n_params, params["t"].device, torch.float32), npairs
+            rows, blocks, (n_params, params["t"].device, torch.float32), npairs
         )
         land["h"].div_(npairs)
         land["g"].div_(npairs)
@@ -459,7 +459,7 @@ def test_attached_rows_respect_max_pairs_dropped_images_and_repeated_forward():
         edge_boost=None,
         viewgraph_max_magnification=2.0,
     )
-    opts = dict(
+    cfg = SolverConfig(
         clamp_max=(10.0, 3.0),
         schedule="joint",
         max_num_iterations=1,
@@ -469,30 +469,23 @@ def test_attached_rows_respect_max_pairs_dropped_images_and_repeated_forward():
         tangent=None,
         anneal=0,
         restart_last=0,
-        top_up_at=(),
     )
-    lm(max_pairs=0, **opts)  # 0 means unlimited (must not drop ordinary pairs)
+    lm(cfg.replace(max_pairs=0))  # 0 means unlimited (must not drop ordinary pairs)
     assert lm.pairs_drawn > 0
-    lm(max_pairs=1, **opts)
+    lm(cfg.replace(max_pairs=1))
     assert len(lm._rows["src"]) <= 2
-    lm(dropped_images=["5/im.png"], **opts)
+    lm(cfg, dropped_images=["5/im.png"])
     r = lm._rows
     idx5 = lm.image_id_map["5/im.png"]
     assert int(((r["src"] == idx5) | (r["tgt"] == idx5)).sum()) == 0
     # Second forward with fixed_images=[] and fine_edges enabled must not KeyError('row_tag').
     lm(
+        cfg.replace(
+            clamp_max=(3.0,),
+            fine_edges={"low_threshold": 0.05, "high_threshold": 0.1},
+            fine_size=None,
+        ),
         fixed_images=[],
-        clamp_max=(3.0,),
-        schedule="joint",
-        max_num_iterations=1,
-        fine_edges={"low_threshold": 0.05, "high_threshold": 0.1},
-        fine_size=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=(),
     )
     # Clamping level DTs at low resolution (48x48) must NOT permanently overwrite
     # requested levels in _mag["pairs"] when rebuilding at higher resolution (256x256).
@@ -547,12 +540,9 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         edge_boost=None,
         viewgraph_max_magnification=2.0,
     )
-    assert lm_all_mag.len_viewgraph == 0
-    lm_all_mag(
+    base_cfg = SolverConfig(
         clamp_max=(10.0, 3.0),
         schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
         max_num_iterations=1,
         fine_edges=None,
         mutual_check=None,
@@ -560,8 +550,9 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         tangent=None,
         anneal=0,
         restart_last=0,
-        top_up_at=(),
     )
+    assert lm_all_mag.len_viewgraph == 0
+    lm_all_mag(base_cfg)
     assert lm_all_mag._cam_scale is True
     assert lm_all_mag._img_lens is not None
 
@@ -620,19 +611,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         edge_boost=None,
         viewgraph_max_magnification=2.0,
     )
-    lm_mix(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-    )
+    lm_mix(base_cfg)
     row_pairs = set(
         zip(lm_mix._rows["src"].tolist(), lm_mix._rows["tgt"].tolist(), strict=True)
     )
@@ -677,19 +656,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         edge_boost=None,
         viewgraph_max_magnification=2.0,
     )
-    lm_mix32(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-    )
+    lm_mix32(base_cfg)
     row_pairs32 = set(
         zip(lm_mix32._rows["src"].tolist(), lm_mix32._rows["tgt"].tolist(), strict=True)
     )
@@ -722,19 +689,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         viewgraph_max_magnification=2.0,
     )
     assert lm_nomag._mag is None
-    lm_nomag(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-    )
+    lm_nomag(base_cfg)
     assert lm_nomag.regate_info["last"].get("added", 0) == 0
     vg_nomag = {tuple(sorted(p)) for p in lm_nomag.viewgraph}
     assert ("3/im.png", "4/im.png") not in vg_nomag
@@ -771,20 +726,12 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     lm_chain.len_viewgraph = 1
     lm_chain._mag["pairs"] = [p for p in lm_chain._mag["pairs"] if max(p[0], p[1]) < 3]
     lm_chain._mag["kept"] = [False] * len(lm_chain._mag["pairs"])
-    lm_chain(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=(),
-    )
+    orig_rt = lm_chain.retest_pairs
+    lm_chain.retest_pairs = lambda *a, **k: {"secs": 0.0}
+    try:
+        lm_chain(base_cfg)
+    finally:
+        lm_chain.retest_pairs = orig_rt
     orig_counts = lm_chain._retest_counts
 
     def _fake_chain_counts(pairs, camera):
@@ -833,19 +780,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     vg_rev0 = {tuple(sorted(p)) for p in lm_rev.viewgraph}
     assert ("3/im.png", "5/im.png") not in vg_rev0
     assert ("4/im.png", "5/im.png") not in vg_rev0
-    lm_rev(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-    )
+    lm_rev(base_cfg)
     vg_rev1 = {tuple(sorted(p)) for p in lm_rev.viewgraph}
     assert ("3/im.png", "5/im.png") not in vg_rev1
     assert ("4/im.png", "5/im.png") not in vg_rev1
@@ -875,20 +810,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         viewgraph_max_magnification=64.0,
     )
     assert all("3/im.png" not in p for p in lm_hi.viewgraph)
-    lm_hi(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=("warm", "last"),
-    )
+    lm_hi(base_cfg)
     assert all("3/im.png" not in p for p in lm_hi.viewgraph)
 
     # 10. Pairs below min_points must also pass the bidirectional + <= 32x
@@ -924,20 +846,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
             400 <= c < 750 and "3/im.png" in p
             for p, c in (lm_top.valid_points_per_pair or {}).items()
         )
-        lm_top(
-            clamp_max=(10.0, 3.0),
-            schedule="depth_last",
-            camera_depth_scale=True,
-            multi_start=False,
-            max_num_iterations=1,
-            fine_edges=None,
-            mutual_check=None,
-            oriented=None,
-            tangent=None,
-            anneal=0,
-            restart_last=0,
-            top_up_at=("warm", "last"),
-        )
+        lm_top(base_cfg)
         assert all("3/im.png" not in p for p in lm_top.viewgraph)
 
     # 11. Retesting must be able to create the very first magnified attachment
@@ -969,20 +878,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     # Move image 3 into view so retesting discovers the 3x links to images 0..2.
     with torch.no_grad():
         lm_first.lm_params["t"][3, 0] = 0.015
-    lm_first(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=("warm", "last"),
-    )
+    lm_first(base_cfg)
     assert lm_first._mag is not None
     assert lm_first.regate_info["warm"].get("added_magnified", 0) >= 2
     row_pairs_f = set(
@@ -1017,20 +913,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     assert lm_warm._mag is not None
     with torch.no_grad():
         lm_warm.lm_params["t"][4, 0] = 0.020
-    lm_warm(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=("warm",),
-    )
+    lm_warm(base_cfg)
     assert lm_warm.regate_info["warm"].get("added_magnified", 0) >= 2
     row_pairs_w = set(
         zip(lm_warm._rows["src"].tolist(), lm_warm._rows["tgt"].tolist(), strict=True)
@@ -1082,21 +965,25 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     }
     with torch.no_grad():
         lm_fine.lm_params["t"][3, 0] = 0.015
-    lm_fine(
-        clamp_max=(10.0, 3.0),
-        schedule="depth_last",
-        camera_depth_scale=True,
-        multi_start=False,
-        max_num_iterations=1,
-        fine_edges={"low_threshold": 0.05, "high_threshold": 0.15},
-        fine_size=320,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=("warm",),
-    )
+    orig_fine_rt = lm_fine.retest_pairs
+    fine_rt_calls = [0]
+
+    def _warm_only_retest(params=None, magnification=True):
+        fine_rt_calls[0] += 1
+        if fine_rt_calls[0] == 1:
+            return orig_fine_rt(params, magnification)
+        return {"secs": 0.0}
+
+    lm_fine.retest_pairs = _warm_only_retest
+    try:
+        lm_fine(
+            base_cfg.replace(
+                fine_edges={"low_threshold": 0.05, "high_threshold": 0.15},
+                fine_size=320,
+            )
+        )
+    finally:
+        lm_fine.retest_pairs = orig_fine_rt
     assert lm_fine._lvl_dt is not None
     assert int(lm_fine._rows["lvl"].max().item()) >= 1
     assert int(lm_fine._rows["hw_t"].max().item()) == 320
@@ -1115,18 +1002,8 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
         edge_boost=None,
         viewgraph_max_magnification=2.0,
     )
-    lm_three(
-        clamp_max=(3.0,),
-        schedule="joint",
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=(),
-    )
+    joint_cfg = base_cfg.replace(clamp_max=(3.0,), schedule="joint")
+    lm_three(joint_cfg)
     assert lm_three.num_pairs == pytest.approx(3.0)
 
     # 15. Warm retest connectivity when dropped_mag is empty must still include
@@ -1155,18 +1032,7 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
 
     lm_wconn._retest_counts = _fake_ord_counts
     try:
-        lm_wconn(
-            clamp_max=(3.0,),
-            schedule="joint",
-            max_num_iterations=1,
-            fine_edges=None,
-            mutual_check=None,
-            oriented=None,
-            tangent=None,
-            anneal=0,
-            restart_last=0,
-            top_up_at=("warm",),
-        )
+        lm_wconn(joint_cfg)
     finally:
         lm_wconn._retest_counts = orig_wc
     assert lm_wconn.regate_info["warm"]["added"] == 1
@@ -1216,50 +1082,36 @@ def test_all_magnified_viewgraph_and_disabled_magnified_attach():
     # _lvl_dt=None, _attached=True.
     with torch.no_grad():
         lm_rep.lm_params["t"][3, 0] = 0.015
-    lm_rep(
-        clamp_max=(3.0,),
-        schedule="joint",
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=("warm",),
-    )
+    orig_rep_rt = lm_rep.retest_pairs
+    rep_rt_calls = [0]
+
+    def _rep_warm_only(params=None, magnification=True):
+        rep_rt_calls[0] += 1
+        if rep_rt_calls[0] == 1:
+            return orig_rep_rt(params, magnification)
+        return {"secs": 0.0}
+
+    lm_rep.retest_pairs = _rep_warm_only
+    try:
+        lm_rep(joint_cfg)
+    finally:
+        lm_rep.retest_pairs = orig_rep_rt
     assert lm_rep._attached is True and getattr(lm_rep, "_lvl_dt", None) is None
     # Call 2: attach disabled (fixed_images=[]) + fine reload to 120x320 -> must clear _attached.
     lm_rep(
-        clamp_max=(3.0,),
-        depth="pixel",
+        joint_cfg.replace(
+            fine_edges={"low_threshold": 0.05, "high_threshold": 0.15},
+            fine_size=320,
+        ),
         fixed_images=[],
-        schedule="joint",
-        max_num_iterations=1,
-        fine_edges={"low_threshold": 0.05, "high_threshold": 0.15},
-        fine_size=320,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=(),
     )
     assert lm_rep._attached is False
     # Call 3: re-enable attach at 120x320 -> must rebuild level DTs with lvl >= 1.
-    lm_rep(
-        clamp_max=(3.0,),
-        depth="pixel",
-        schedule="joint",
-        max_num_iterations=1,
-        fine_edges=None,
-        mutual_check=None,
-        oriented=None,
-        tangent=None,
-        anneal=0,
-        restart_last=0,
-        top_up_at=(),
-    )
+    lm_rep.retest_pairs = lambda *a, **k: {"secs": 0.0}
+    try:
+        lm_rep(joint_cfg)
+    finally:
+        lm_rep.retest_pairs = orig_rep_rt
     assert lm_rep._lvl_dt is not None
     assert int(lm_rep._rows["lvl"].max().item()) >= 1
 

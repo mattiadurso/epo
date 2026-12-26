@@ -12,7 +12,6 @@ Typical usage::
     epo.to_colmap("out/sparse")  # export refined COLMAP model
 """
 
-import gc
 import logging
 import math
 import os
@@ -35,6 +34,7 @@ from epo.helpers.cuda_graph_ops import (
     GeometryHead,
     StaticGraph,
     capture_forward_backward,
+    release_captured_graph,
 )
 from epo.helpers.frustum import build_view_graph_from_frustums
 from epo.helpers.lens_groups import camera_groups
@@ -283,6 +283,7 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         viewgraph_max_magnification=None,
         run_mode="inference",  # or "debug" for deterministic results and more logging
         _ff_data=None,  # internal; set by `from_ff` to bypass disk loaders
+        _preloaded=None,  # internal; pre-decoded working/fine images from one decode
     ):
         super().__init__()
         # Without CUDA every kernel has a plain-torch version
@@ -458,13 +459,24 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             prime_triton_key()
 
         # Loading
+        preloaded = None
         if _ff_data is None:
             ## Load Reconstruction
-            self.recon = read_reconstruction_without_points(self.reconstruction_path)
+            self.recon = (
+                read_reconstruction_without_points(self.reconstruction_path)
+                if isinstance(self.reconstruction_path, str | os.PathLike)
+                else self.reconstruction_path
+            )
 
             ## Images: their resize geometry now, the pixels at the viewgraph
             s_time = time.perf_counter()
-            to_decode = self._image_geometry()
+            if _preloaded is not None:
+                preloaded = (
+                    _preloaded.result() if hasattr(_preloaded, "result") else _preloaded
+                )
+                to_decode = self._preloaded_geometry(preloaded)
+            else:
+                to_decode = self._image_geometry()
             if self.log_granular_time:
                 self.timings["load_images"] = time.perf_counter() - s_time
 
@@ -523,6 +535,20 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             s_time = time.perf_counter()
             for name, entry in decode.result().items():
                 self.images[name]["image"] = entry["image"]
+                if "also" in entry:
+                    self._decoded_also[name] = entry["also"]
+            if self.log_granular_time:
+                self.timings["load_images"] += time.perf_counter() - s_time
+        elif preloaded is not None:
+            s_time = time.perf_counter()
+            for name in self.images:
+                entry = preloaded[name]
+                self.images[name]["image"] = (
+                    entry["image_u8"]
+                    .float()
+                    .div_(255.0)
+                    .to(self.device, dtype=self.dtype)
+                )
                 if "also" in entry:
                     self._decoded_also[name] = entry["also"]
             if self.log_granular_time:
@@ -662,10 +688,9 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
         self.optim_convergence = False
         self.convergence_loss = False
 
-        gc.collect()
         torch.cuda.empty_cache()
 
-        # Close `total_loading` after the trailing GC + CUDA cache flush so
+        # Close `total_loading` after the trailing CUDA cache flush so
         # the number actually covers everything `__init__` does.
         self._sync()
         self.timings["total_loading"] = time.perf_counter() - load_start
@@ -1321,6 +1346,7 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
             # The head subsumes the pose MLP, and a graph cannot be replayed
             # inside another capture — so the MLP's own graph must go.
             self.poses.use_mlp_graph = False
+            release_captured_graph(getattr(self.poses, "_graphed_mlp", None))
             self.poses._graphed_mlp = None
             try:
                 self._geometry_graph = capture_forward_backward(head)
@@ -1329,7 +1355,8 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
                     "Geometry graph capture failed (%s); running eager.", exc
                 )
                 self.use_geometry_graph = False
-                self.poses.use_mlp_graph = True
+                # Keep use_mlp_graph False so update_all_matrices() runs eager
+                # instead of starting a second capture while already OOM.
                 self.poses.update_all_matrices()
                 self.intrinsics.update_all_matrices()
                 self.unproject_edges_to_3D()
@@ -1858,6 +1885,22 @@ class EPO(nn.Module, MiscModule, ReconstructModule):
                 resized_wh[1] / file_wh[1],
             )
         return torch.cat([params, torch.tensor([aspect], dtype=params.dtype)])
+
+    def _preloaded_geometry(self, preloaded):
+        """Populate ``self.images`` geometry and ``image_path_list`` from preloaded RGBs."""
+        registered = {img.name for img in self.recon.images.values()}
+        self.images = {
+            name: {
+                "coords": preloaded[name]["coords"],
+                "scale": preloaded[name]["scale"],
+                "hw": preloaded[name]["hw"],
+            }
+            for name in sorted(preloaded)
+            if name in registered
+        }
+        self.num_images = len(self.images)
+        self.image_path_list = sorted(preloaded[n]["path"] for n in self.images)
+        return None
 
     def _image_geometry(self):
         """``self.images`` with every registered image's resize geometry,

@@ -20,6 +20,12 @@ from types import MappingProxyType
 import torch
 import torch.nn.functional as F
 
+from epo.triton_dev.dispatch import dispatch, kernel
+
+structure_lmin_triton = kernel(
+    "epo.triton_dev.lm_helpers.feature_corners", "structure_lmin_triton"
+)
+
 FEATURE_CORNERS_DEFAULTS = MappingProxyType(
     {
         "frac": 0.55,
@@ -111,17 +117,98 @@ def _crop_working_map(m, hi_w, wi_w):
     return m
 
 
-def _confidence_valid_mask(conf, threshold):
-    """Mirror EPO._extract_edges confidence filtering on a 2D confidence map."""
-    finite = torch.isfinite(conf)
-    if not bool(finite.any()):
-        return finite
-    fin_vals = conf[finite]
-    c_min, c_max = fin_vals.min(), fin_vals.max()
+def _structure_lmin_torch(maps_chunk, stride_ds):
+    """Torch reference for structure-tensor ``lambda_min(G_F)`` on NHWC maps."""
+    f_ch = maps_chunk.permute(0, 3, 1, 2)
+    if stride_ds > 1 and f_ch.shape[2] >= stride_ds and f_ch.shape[3] >= stride_ds:
+        f_ch = F.avg_pool2d(f_ch, stride_ds, stride=stride_ds)
+        eff_ds = stride_ds
+    else:
+        eff_ds = 1
+    f_ch = F.normalize(f_ch.float(), dim=1, eps=1e-6)
+    b, _, h, w = f_ch.shape
+    g3 = f_ch.new_zeros((b, 3, h, w))
+    gx = 0.5 * (f_ch[:, :, :, 2:] - f_ch[:, :, :, :-2]) if w >= 3 else None
+    gy = 0.5 * (f_ch[:, :, 2:, :] - f_ch[:, :, :-2, :]) if h >= 3 else None
+    if gx is not None:
+        g3[:, 0, :, 1:-1] = (gx * gx).sum(1)
+    if gy is not None:
+        g3[:, 2, 1:-1, :] = (gy * gy).sum(1)
+    if gx is not None and gy is not None:
+        g3[:, 1, 1:-1, 1:-1] = (gx[:, :, 1:-1, :] * gy[:, :, :, 1:-1]).sum(1)
+    del f_ch, gx, gy
+    s = F.avg_pool2d(g3, 5, stride=1, padding=2)
+    s11, s12, s22 = s[:, 0], s[:, 1], s[:, 2]
+    str_tr = s11 + s22
+    str_disc = ((s11 - s22) ** 2 + 4.0 * s12 * s12).clamp(min=0.0).sqrt()
+    return 0.5 * (str_tr - str_disc).clamp(min=0.0), eff_ds
+
+
+def _structure_lmin(maps_chunk, stride_ds):
+    """Structure-tensor ``lambda_min(G_F)`` (Triton on CUDA power-of-two C)."""
+    c = int(maps_chunk.shape[-1])
+    ok_tri = c >= 1 and (c & (c - 1)) == 0 and stride_ds in (1, 2)
+    return dispatch(
+        structure_lmin_triton,
+        _structure_lmin_torch,
+        maps_chunk,
+        stride_ds,
+        on=maps_chunk,
+        when=ok_tri,
+    )
+
+
+def _peak_conf_ok(entry, hi_w, wi_w, hd, wd, ydg, xdg, conf_thresh, device):
+    """Evaluate confidence validity at NMS peaks without a full-map ``norm``."""
+    cmap = _crop_working_map(
+        entry["confidence"].to(device=device, dtype=torch.float32), hi_w, wi_w
+    )
+    if cmap.shape != (hd, wd):
+        return None
+    fin = torch.isfinite(cmap)
+    if not bool(fin.any()):
+        return torch.zeros(ydg.shape, device=device, dtype=torch.bool)
+    fv = cmap[fin]
+    c_min, c_max = fv.min(), fv.max()
+    cp = cmap[ydg, xdg]
     if float(c_max - c_min) <= 1e-8:
-        return finite & (conf > 0)
-    norm = (conf - c_min) / (c_max - c_min)
-    return finite & (norm > threshold)
+        return torch.isfinite(cp) & (cp > 0)
+    return torch.isfinite(cp) & ((cp - c_min) / (c_max - c_min) > conf_thresh)
+
+
+def _peak_depth_ok(
+    entry, hi_w, wi_w, xwg, ywg, min_d, depth_rng, use_conf, conf_thresh, device
+):
+    """Evaluate 3x3 log-depth range and optional confidence at NMS peaks only."""
+    d_raw = _crop_working_map(entry["depth"], hi_w, wi_w)
+    hd, wd = int(d_raw.shape[0]), int(d_raw.shape[1])
+    xdg = (xwg * (wd / max(wi_w, 1))).round().long().clamp(0, wd - 1)
+    ydg = (ywg * (hd / max(hi_w, 1))).round().long().clamp(0, hd - 1)
+    offs = torch.tensor([-1, 0, 1], device=d_raw.device, dtype=torch.long)
+    oy, ox = offs.repeat_interleave(3)[None, :], offs.repeat(3)[None, :]
+    ny = ydg.to(d_raw.device)[:, None] + oy
+    nx = xdg.to(d_raw.device)[:, None] + ox
+    inb = ((ny >= 0) & (ny < hd) & (nx >= 0) & (nx < wd)).to(device)
+    dv = d_raw[ny.clamp(0, hd - 1), nx.clamp(0, wd - 1)].to(
+        device=device, dtype=torch.float32
+    )
+    v_ok = torch.isfinite(dv) & (dv > min_d)
+    lz = torch.log(torch.where(v_ok, dv, dv.new_full((), min_d)))
+    hi_z = torch.where(inb, lz, lz.new_full((), -float("inf"))).amax(1)
+    lo_z = -torch.where(inb, -lz, lz.new_full((), -float("inf"))).amax(1)
+    okg = (
+        v_ok[:, 4]
+        & ((hi_z - lo_z) <= depth_rng)
+        & (xwg >= 2.0)
+        & (xwg <= wi_w - 3.0)
+        & (ywg >= 2.0)
+        & (ywg <= hi_w - 3.0)
+    )
+    if use_conf and entry.get("confidence") is not None:
+        cok = _peak_conf_ok(entry, hi_w, wi_w, hd, wd, ydg, xdg, conf_thresh, device)
+        if cok is not None:
+            okg = okg & cok
+    return dv[:, 4], okg
 
 
 @torch.no_grad()
@@ -129,11 +216,11 @@ def swap_feature_corners(epo, params, maps, hw, scale, cfg):
     """Replace weakest rank-1 Canny edges in-place with ``lambda_min(G_F)`` corners.
 
     Returns ``(new_params, restore_state)`` when active, or ``(params, None)``
-    when the scene is ineligible (non-pixel depth, localization / fixed-map
-    solve, missing dense depth maps, or zero-edge canvas). ``restore_state``
-    must be passed to :func:`restore_feature_corners` in a ``finally`` block.
+    when the scene is ineligible (localization / fixed-map solve, missing dense
+    depth maps, or zero-edge canvas). ``restore_state`` must be passed to
+    :func:`restore_feature_corners` in a ``finally`` block.
     """
-    if cfg is None or "a" not in params or getattr(epo, "depth_mode", None) != "pixel":
+    if cfg is None or "a" not in params:
         return params, None
     # Never mutate fixed-map / localization solves (preserves fixed_images and
     # query_depth=False contracts in epo.reloc.solve and online windows).
@@ -262,28 +349,7 @@ def swap_feature_corners(epo, params, maps, hw, scale, cfg):
 
     for i0 in range(0, N, chunk):
         i1 = min(i0 + chunk, N)
-        # Pool in native storage dtype (e.g. fp16) BEFORE promoting to fp32.
-        f_ch = maps[i0:i1].permute(0, 3, 1, 2)
-        if stride_ds > 1 and f_ch.shape[2] >= stride_ds and f_ch.shape[3] >= stride_ds:
-            f_ch = F.avg_pool2d(f_ch, stride_ds, stride=stride_ds)
-            eff_ds = stride_ds
-        else:
-            eff_ds = 1
-        f_ch = F.normalize(f_ch.float(), dim=1, eps=1e-6)
-        gx = torch.zeros_like(f_ch)
-        gy = torch.zeros_like(f_ch)
-        if f_ch.shape[3] >= 3:
-            gx[:, :, :, 1:-1] = 0.5 * (f_ch[:, :, :, 2:] - f_ch[:, :, :, :-2])
-        if f_ch.shape[2] >= 3:
-            gy[:, :, 1:-1, :] = 0.5 * (f_ch[:, :, 2:, :] - f_ch[:, :, :-2, :])
-        s11 = F.avg_pool2d((gx * gx).sum(1, keepdim=True), 5, stride=1, padding=2)
-        s12 = F.avg_pool2d((gx * gy).sum(1, keepdim=True), 5, stride=1, padding=2)
-        s22 = F.avg_pool2d((gy * gy).sum(1, keepdim=True), 5, stride=1, padding=2)
-        del f_ch, gx, gy
-        str_tr = s11 + s22
-        str_disc = ((s11 - s22) ** 2 + 4.0 * s12 * s12).clamp(min=0.0).sqrt()
-        lmin_2d = (0.5 * (str_tr - str_disc).clamp(min=0.0)).squeeze(1)
-        del s11, s12, s22, str_tr, str_disc
+        lmin_2d, eff_ds = _structure_lmin(maps[i0:i1], stride_ds)
         Hd_f, Wd_f = lmin_2d.shape[1], lmin_2d.shape[2]
 
         nms_ks = [
@@ -347,51 +413,18 @@ def swap_feature_corners(epo, params, maps, hw, scale, cfg):
 
             name = inv_map[i]
             entry = images[name]
-            dmap = _crop_working_map(
-                entry["depth"].to(device=device, dtype=torch.float32), hi_w, wi_w
-            )
-            Hd, Wd = dmap.shape
-            d_valid = torch.isfinite(dmap) & (dmap > min_d)
-            if not bool(d_valid.any()):
-                continue
-            logz = torch.log(torch.where(d_valid, dmap, torch.full_like(dmap, min_d)))
-            lz4 = logz[None, None]
-            rng = F.max_pool2d(lz4, 3, stride=1, padding=1)[0, 0] - (
-                -F.max_pool2d(-lz4, 3, stride=1, padding=1)[0, 0]
-            )
-            depth_ok = d_valid & (rng <= depth_rng)
-            if use_conf and entry.get("confidence") is not None:
-                cmap = _crop_working_map(
-                    entry["confidence"].to(device=device, dtype=torch.float32),
-                    hi_w,
-                    wi_w,
-                )
-                if cmap.shape == (Hd, Wd):
-                    depth_ok = depth_ok & _confidence_valid_mask(cmap, conf_thresh)
-
-            xdg = (xwg * (Wd / max(wi_w, 1))).round().long().clamp(0, Wd - 1)
-            ydg = (ywg * (Hd / max(hi_w, 1))).round().long().clamp(0, Hd - 1)
-            okg = (
-                depth_ok[ydg, xdg]
-                & (xwg >= 2.0)
-                & (xwg <= wi_w - 3.0)
-                & (ywg >= 2.0)
-                & (ywg <= hi_w - 3.0)
-            )
-            xwg, ywg, sc_g, xdg, ydg = (
-                xwg[okg],
-                ywg[okg],
-                sc_g[okg],
-                xdg[okg],
-                ydg[okg],
-            )
+            d_cen, okg = _peak_depth_ok(
+                entry, hi_w, wi_w, xwg, ywg, min_d, depth_rng,
+                use_conf, conf_thresh, device,
+            )  # fmt: skip
+            xwg, ywg, sc_g, d_cen = xwg[okg], ywg[okg], sc_g[okg], d_cen[okg]
             k_cap = min(int(round(n_val * frac)), int(sc_g.numel()))
             if k_cap <= 0:
                 continue
 
             ord_g = _grid_rank_select(xwg, ywg, sc_g, wi_w, hi_w, grid_n, k_cap)
             xwg, ywg = xwg[ord_g], ywg[ord_g]
-            z_g = dmap[ydg[ord_g], xdg[ord_g]].clamp(min=min_d)
+            z_g = d_cen[ord_g].clamp(min=min_d)
             gnx = (xwg / max(wi_w - 1, 1)) * 2.0 - 1.0
             gny = (ywg / max(hi_w - 1, 1)) * 2.0 - 1.0
             grid_pts = torch.stack([gnx, gny], dim=-1).view(1, 1, -1, 2)

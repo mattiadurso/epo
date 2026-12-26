@@ -11,8 +11,10 @@ same image as the only data (no ground truth, no other image):
              The edges within ``gate`` of that affine fit are the data, an
              image-guided smoothness prior carries ``f`` to the other pixels.
 
-Everything runs on the device of the inputs. Poses, intrinsics and 3D points
-are not touched.
+With ``fill=False`` (default) invalid and ``< conf`` pixels stay 0; with
+``fill=True`` missing and ``< FILL_CONF`` pixels are filled from their
+surroundings. Everything runs on the device of the inputs. Poses, intrinsics
+and 3D points are not touched.
 """
 
 from collections import defaultdict
@@ -23,6 +25,8 @@ import torch.nn.functional as F
 MODES = ("none", "lstsq", "field")
 # VGGT-Omega's depth-confidence floor: below it the dense map is not trusted.
 CONF = 2.5
+# Hole-filling settings when fill=True (pixels < FILL_CONF are filled in).
+FILL_CONF, FILL_LAM, FILL_WEIGHT = 1.1, 4.0, 1e3
 # Fewer usable edges than this: a median scale instead of the affine fit.
 MIN_EDGES = 50
 RANSAC = {"hypotheses": 200, "subset": 300, "threshold": 0.03}
@@ -93,6 +97,24 @@ def _fit_image(item, generator, seed, conf):
     return valid, y, x, z, t, a, b
 
 
+def _smoothness(image, hh, ww, lam, device):
+    """Perona-Malik edge-stopping smoothness weights on an ``(hh, ww)`` grid."""
+    if image is None:
+        return (
+            torch.full((hh, max(ww - 1, 0)), lam, device=device),
+            torch.full((max(hh - 1, 0), ww), lam, device=device),
+        )
+    # ITU-R BT.601 luma, averaged over each cell.
+    rgb = image.to(device)[:3].float()
+    luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+    g = F.interpolate(luma[None, None], size=(hh, ww), mode="area")[0, 0]
+    # Edge-stopping function of Perona & Malik (1990): the field may jump
+    # where the image does.
+    wx = lam / (1 + ((g[:, 1:] - g[:, :-1]) / FIELD["sigma"]) ** 2)
+    wy = lam / (1 + ((g[1:] - g[:-1]) / FIELD["sigma"]) ** 2)
+    return wx, wy
+
+
 def _field_system(item, fit):
     """One image's field problem on the coarse grid.
 
@@ -112,14 +134,7 @@ def _field_system(item, fit):
     cnt = torch.zeros(hh * ww, device=t.device)
     rhs = cnt.clone().index_add_(0, cell, val)
     cnt.index_add_(0, cell, torch.ones_like(val))
-    # ITU-R BT.601 luma, averaged over each cell.
-    rgb = item["image"].to(t.device)[:3].float()
-    luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-    g = F.interpolate(luma[None, None], size=(hh, ww), mode="area")[0, 0]
-    # Edge-stopping function of Perona & Malik (1990): the field may jump
-    # where the image does.
-    wx = FIELD["lam"] / (1 + ((g[:, 1:] - g[:, :-1]) / FIELD["sigma"]) ** 2)
-    wy = FIELD["lam"] / (1 + ((g[1:] - g[:-1]) / FIELD["sigma"]) ** 2)
+    wx, wy = _smoothness(item["image"], hh, ww, FIELD["lam"], t.device)
     return cnt.view(hh, ww), rhs.view(hh, ww), wx, wy
 
 
@@ -197,7 +212,39 @@ def solve_field(cnt, rhs, wx, wy, tol=1e-5, max_iter=5000):
     return x
 
 
-def _field_maps(items, fits):
+def _fill_holes(items, preds):
+    """Fill missing or low-confidence pixels with image-guided log-depth diffusion."""
+    down, out, groups = FIELD["down"], [p.cpu() for p in preds], defaultdict(list)
+    for i, (item, pred) in enumerate(zip(items, preds, strict=True)):
+        ok, conf = torch.isfinite(pred) & (pred > 0), item.get("confidence")
+        keep = ok if conf is None else ok & (conf.to(pred.device) >= FILL_CONF)
+        if bool(keep.all()) or not bool(keep.any()):
+            continue
+        hh, ww = max(pred.shape[0] // down, 1), max(pred.shape[1] // down, 1)
+        lz = torch.where(keep, pred.clamp(min=1e-6).float().log(), 0.0)
+        pair = torch.stack([keep.float(), lz])[None]
+        mc, ls = F.interpolate(pair, (hh, ww), mode="area")[0]
+        lm = ls / mc.clamp(min=1e-6)
+        has = (mc > 0.75) if bool((mc > 0.75).any()) else (mc > 0)
+        lz0 = (lm * has.float()).sum() / has.float().sum().clamp(min=1)
+        cnt = torch.where(has, FILL_WEIGHT, 0.0)
+        wx, wy = _smoothness(item.get("image"), hh, ww, FILL_LAM, pred.device)
+        lo, hi = float(lz[keep].min()), float(lz[keep].max())
+        groups[(hh, ww)].append((i, keep, lz0, lo, hi, cnt, cnt * (lm - lz0), wx, wy))
+    for grp in groups.values():
+        stacked = (torch.stack([g[k] for g in grp]) for k in range(5, 9))
+        for (i, keep, lz0, lo, hi, *_), f in zip(
+            grp, solve_field(*stacked, tol=1e-6), strict=True
+        ):
+            p = preds[i]
+            up = F.interpolate(
+                (f + lz0)[None, None], p.shape, mode="bilinear", align_corners=False
+            )[0, 0].clamp(lo, hi)
+            out[i] = torch.where(keep, p, torch.exp(up).to(p.dtype)).cpu()
+    return out
+
+
+def _field_maps(items, fits, fill=False):
     """The ``"field"`` depth maps: one system per image, solved per shape."""
     systems = [_field_system(item, fit) for item, fit in zip(items, fits, strict=True)]
     groups = defaultdict(list)
@@ -212,11 +259,13 @@ def _field_maps(items, fits):
                 f[None, None].to(dense.dtype), size=tuple(dense.shape),
                 mode="bilinear", align_corners=False,
             )[0, 0]  # fmt: skip
-            out[i] = torch.where(fits[i][0], torch.exp(up) * dense, 0.0).cpu()
-    return out
+            keep = torch.isfinite(dense) & (dense > 0) if fill else fits[i][0]
+            pred = torch.where(keep, torch.exp(up) * dense, 0.0)
+            out[i] = pred if fill else pred.cpu()
+    return _fill_holes(items, out) if fill else out
 
 
-def refit_depth_maps(items, mode, conf=CONF, seed=42):
+def refit_depth_maps(items, mode, conf=CONF, seed=42, fill=False):
     """Dense depth maps that agree with the refined edge depths.
 
     Args:
@@ -228,12 +277,14 @@ def refit_depth_maps(items, mode, conf=CONF, seed=42):
             or ``None``, and for ``"field"`` ``"image"`` ``(3, h, w)`` RGB in
             ``[0, 1]`` at any size.
         mode: ``"lstsq"`` or ``"field"`` (module docstring).
-        conf: Dense pixels with a confidence below it are invalid.
+        conf: Dense pixels with a confidence below it are skipped by the fit
+            (and zeroed when ``fill`` is False).
         seed: Seed of the RANSAC draws, the same for every image.
+        fill: If True, fill missing and ``< FILL_CONF`` pixels from their
+            surroundings instead of zeroing invalid or ``< conf`` pixels.
 
     Returns:
-        One ``(H, W)`` CPU tensor per image: the refit depth, 0 where the
-        dense map is invalid.
+        One ``(H, W)`` CPU tensor per image (0 where invalid unless ``fill``).
 
     Raises:
         ValueError: If ``mode`` is not one of the two.
@@ -245,10 +296,12 @@ def refit_depth_maps(items, mode, conf=CONF, seed=42):
     generator = torch.Generator(device=items[0]["depth"].device)
     fits = [_fit_image(item, generator, seed, conf) for item in items]
     if mode == "field":
-        return _field_maps(items, fits)
+        return _field_maps(items, fits, fill=fill)
     out = []
     for item, (valid, *_, a, b) in zip(items, fits, strict=True):
         dense = item["depth"]
         fitted = (a.to(dense.dtype) * dense + b.to(dense.dtype)).clamp(min=0)
-        out.append(torch.where(valid, fitted, 0.0).cpu())
-    return out
+        keep = torch.isfinite(dense) & (dense > 0) if fill else valid
+        pred = torch.where(keep, fitted, 0.0)
+        out.append(pred if fill else pred.cpu())
+    return _fill_holes(items, out) if fill else out

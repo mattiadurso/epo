@@ -330,12 +330,12 @@ def test_set_pairs_protects_bridges_via_image_id_map():
 
     # Unprotected draw on the same fixture drops at least one bridge.
     lm = _lm_shell_with_bridges(names, id_map, g1 + g2 + bridges, set())
-    lm.set_pairs(40, "balanced")
+    lm.set_pairs(40)
     assert not bridge_ids.issubset(_drawn_pairs(lm))
 
     # Protected draw keeps all bridges (both unweighted and with down-weighted _pair_w).
     lm.bridge_pairs = set(bridges)
-    lm.set_pairs(40, "balanced")
+    lm.set_pairs(40)
     assert lm.pairs_drawn == 40
     assert bridge_ids.issubset(_drawn_pairs(lm))
 
@@ -345,12 +345,12 @@ def test_set_pairs_protects_bridges_via_image_id_map():
     for a, b in g1[:10]:
         W[id_map[a], id_map[b]] = W[id_map[b], id_map[a]] = 0.3
     lm._pair_w = W
-    lm.set_pairs(40, "balanced")
+    lm.set_pairs(40)
     assert bridge_ids.issubset(_drawn_pairs(lm))
 
     # Dropping one bridge endpoint excludes that bridge while protecting the rest.
     lm.set_fixed_images(None, dropped=[names[0]])
-    lm.set_pairs(40, "balanced")
+    lm.set_pairs(40)
     drawn_drop = _drawn_pairs(lm)
     expected_ids = {tuple(sorted((id_map[a], id_map[b]))) for a, b in bridges[1:]}
     dropped_id = tuple(sorted((id_map[bridges[0][0]], id_map[bridges[0][1]])))

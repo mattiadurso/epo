@@ -787,7 +787,6 @@ def test_scale_only_epolm_phase_transitions_and_graphs():
     lm = object.__new__(EPOLM)
     lm.num_images, lm._n_cam, lm.n_params = N, C_cam, n_c
     lm._n_pose, lm.num_pairs, lm.dtype = 6 * N, num_pairs, torch.float32
-    lm.depth_mode, lm.lm_backend, lm.lm_compiled = "pixel", "triton", False
     lm._rows = rows
     lm._geo = lambda: geo
     lm.edges_padded = SimpleNamespace(params=geo["edges"])
@@ -801,9 +800,7 @@ def test_scale_only_epolm_phase_transitions_and_graphs():
     lm.images_cams_ids = torch.stack([torch.arange(N, device="cuda"), cams], dim=1)
     lm._jac_graphs, lm._solve_graph = {}, None
     lm._depth_free = True
-    lm._active_mask = lambda depth=False, fix_first_pose=True: torch.ones(
-        n_c, dtype=torch.bool, device="cuda"
-    )
+    lm._active_mask = lambda: torch.ones(n_c, dtype=torch.bool, device="cuda")
     cost_kw = {"clamp_max": CLAMP, "huber_delta": DELTA, "chunk_rows": 512}
 
     # 1. _phase_land_mode honors keep_h (full landmarks) vs normal pose (scale_only).
@@ -838,7 +835,7 @@ def test_scale_only_epolm_phase_transitions_and_graphs():
     st_rej = {"params": base, "cost": torch.tensor(1.0, device="cuda"), "H": H_s,
               "g": g_s, "land": l_s, "lam": 1e5, "scale": 0.25, "n_small": 0,
               "_scale_cache": ("stale",)}  # fmt: skip
-    lm._depth_phase(st_rej, more=True, fix=True, cost_kw=cost_kw, lambda_init=1e-1)
+    lm._depth_phase(st_rej, more=True, cost_kw=cost_kw)
     assert "V" in st_rej["land"] and "_scale_cache" not in st_rej
 
     # 5. Mode-keyed CUDA graph capture & replay on genuinely perturbed inputs.
@@ -1866,7 +1863,7 @@ def test_dt_tgt_byte_gate_dispatch_plans_and_keys(monkeypatch):
         for grp in lms._groups(rows, True, 512)
     ]
     H_dir, g_dir = lms._assemble(
-        rows, blocks_ref, True, (n_c, base["q"].device, base["q"].dtype), num_pairs
+        rows, blocks_ref, (n_c, base["q"].device, base["q"].dtype), num_pairs
     )
     assert torch.equal(H_off, H_dir)
     assert torch.equal(g_off, g_dir)
@@ -1918,8 +1915,6 @@ def test_dt_tgt_byte_gate_dispatch_plans_and_keys(monkeypatch):
 
     # 4. _triton_prime_key, _prime_oriented (512 -> 1024), and _reads_key track dt_tgt/groups/lvl.
     lm = EPOLM.__new__(EPOLM)
-    lm.lm_backend = "triton"
-    lm.depth_mode = "pixel"
     lm.num_pairs = num_pairs
     lm.n_params = n_c
     lm.sampled_depth = SimpleNamespace(depth=geo["depth"], min_depth=MIN_DEPTH)

@@ -117,6 +117,7 @@ def _blocks_kernel(  # noqa: PLR0913
     POSE_ONLY: tl.constexpr = False, SANITIZE: tl.constexpr = False,
     SCALE_ONLY: tl.constexpr = False, HOIST_SRC: tl.constexpr = False,
     HAS_RAY: tl.constexpr = False, HAS_PPT: tl.constexpr = False,
+    ROW_SRC: tl.constexpr = False,  # srcf indexed by row (M, P, C), not image (N, P, C)
 ):  # fmt: skip
     """Per-row ``J^T W J`` / ``J^T W r`` blocks and the per-edge depth terms.
 
@@ -315,8 +316,8 @@ def _blocks_kernel(  # noqa: PLR0913
             fok, _, g1x, g1y, res1, g2y, res2 = _sample_feat(
                 maps_ptr, srcf_ptr, tl.load(ftgt_ptr + row),
                 tl.load(fsc_ptr + 2 * row), tl.load(fsc_ptr + 2 * row + 1),
-                tl.load(fcut_ptr + row), tl.load(invn_ptr + row), src, p, P,
-                u, v, valid, Hf, Wf, C, BLOCK_P,
+                tl.load(fcut_ptr + row), tl.load(invn_ptr + row),
+                row if ROW_SRC else src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
             )  # fmt: skip
             keep = fok.to(tl.float32)
             if POSE_ONLY:
@@ -468,8 +469,10 @@ def _blocks_kernel(  # noqa: PLR0913
             w = w * tl.load(invn_ptr + row)
             if HAS_EW:  # the soft mutual check's per-edge weight
                 w = w * tl.load(ew_ptr + src * P + p, mask=valid, other=0.0)
-            if PHOTO_W:  # the photometric match's per-lane weight
-                w = w * tl.load(pw_ptr + row * P + p, mask=valid, other=0.0)
+            if PHOTO_W:  # per-lane cost weight (photometric or visibility)
+                w = w * tl.load(
+                    pw_ptr + row.to(tl.int64) * P + p, mask=valid, other=0.0
+                )
             keep = valid.to(tl.float32)
             if POSE_ONLY:
                 (
@@ -832,6 +835,7 @@ def lm_rows_blocks_triton(  # noqa: PLR0913
             PHOTO_W=pw is not None, POSE_ONLY=pose_only, SANITIZE=sanitize,
             SCALE_ONLY=eff_scale, HOIST_SRC=hoist, HAS_RAY=has_ray,
             HAS_PPT=pp_scale_t is not None,
+            ROW_SRC=bool(feat is not None and feat.get("row_src", False)),
             num_stages=1,  # the row walk is no GEMM loop: pipelining only costs
             num_warps=num_warps,
         )  # fmt: skip
@@ -962,7 +966,7 @@ def _depth_only_kernel(  # noqa: PLR0913
         if HAS_EW:
             w = w * tl.load(ew_ptr + src * P + p, mask=valid, other=0.0)
         if PHOTO_W:
-            w = w * tl.load(pw_ptr + row * P + p, mask=valid, other=0.0)
+            w = w * tl.load(pw_ptr + row.to(tl.int64) * P + p, mask=valid, other=0.0)
         keep = valid.to(tl.float32)
         dr_dz = _dr_dz(
             gx, gy, keep, aspt, xn, yn, r2t, st, k1t, k2t, ft, Zs, xt0, xt1,
@@ -1165,6 +1169,7 @@ def _blocks_feat_pose_tgt_kernel(  # noqa: PLR0913
     HAS_LIVE: tl.constexpr, C: tl.constexpr, VW: tl.constexpr,
     SANITIZE: tl.constexpr, HAS_RAY: tl.constexpr = False,
     READ_H: tl.constexpr = False, USE_R5: tl.constexpr = False,
+    ROW_SRC: tl.constexpr = False,
 ):  # fmt: skip
     """Target-major featuremetric pose-only Jacobian kernel with SE(3) adjoint.
 
@@ -1288,8 +1293,8 @@ def _blocks_feat_pose_tgt_kernel(  # noqa: PLR0913
         fok, _, g1x, g1y, res1, g2y, res2 = _sample_feat(
             maps_ptr, srcf_ptr, ftgt,
             tl.load(fsc_ptr + 2 * row), tl.load(fsc_ptr + 2 * row + 1),
-            tl.load(fcut_ptr + row), tl.load(invn_ptr + row), src, p, P, u, v, valid,
-            Hf, Wf, C, BLOCK_P,
+            tl.load(fcut_ptr + row), tl.load(invn_ptr + row),
+            row if ROW_SRC else src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
         )  # fmt: skip
         keep = fok.to(tl.float32)
 
@@ -1374,7 +1379,7 @@ def _blocks_feat_pose_tgt_csr_kernel(  # noqa: PLR0913
     BLOCK_P: tl.constexpr, NEED_LAND: tl.constexpr, HAS_K2: tl.constexpr,
     C: tl.constexpr, VW: tl.constexpr, SANITIZE: tl.constexpr,
     HAS_RAY: tl.constexpr = False, READ_H: tl.constexpr = False,
-    USE_R5: tl.constexpr = False,
+    USE_R5: tl.constexpr = False, ROW_SRC: tl.constexpr = False,
 ):  # fmt: skip
     """Target-major flat-CSR featuremetric pose-only Jacobian kernel.
 
@@ -1493,8 +1498,8 @@ def _blocks_feat_pose_tgt_csr_kernel(  # noqa: PLR0913
         fok, _, g1x, g1y, res1, g2y, res2 = _sample_feat(
             maps_ptr, srcf_ptr, ftgt,
             tl.load(fsc_ptr + 2 * row), tl.load(fsc_ptr + 2 * row + 1),
-            tl.load(fcut_ptr + row), tl.load(invn_ptr + row), src, p, P, u, v, valid,
-            Hf, Wf, C, BLOCK_P,
+            tl.load(fcut_ptr + row), tl.load(invn_ptr + row),
+            row if ROW_SRC else src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
         )  # fmt: skip
         keep = fok.to(tl.float32)
 
@@ -2581,7 +2586,7 @@ def _feat_direct_fallback_kernel(  # noqa: PLR0913
     has_live, has_csr,
     BLOCK_P: tl.constexpr, HAS_K2: tl.constexpr, C: tl.constexpr,
     HAS_RAY: tl.constexpr = False, READ_H: tl.constexpr = False,
-    USE_DOT64: tl.constexpr = True,
+    USE_DOT64: tl.constexpr = True, ROW_SRC: tl.constexpr = False,
 ):  # fmt: skip
     """Per-row early-exit direct FEAT pose-only fallback for rows flagged
     in ``bad_ptr`` by :func:`_adjoint_bad_rows` (supports dense and CSR lists,
@@ -2710,7 +2715,8 @@ def _feat_direct_fallback_kernel(  # noqa: PLR0913
             else:
                 fok, _, g1x, g1y, res1, g2y, res2 = _sample_feat(
                     maps_ptr, srcf_ptr, ftgt, fsc_x, fsc_y, cutoff,
-                    inv_n, src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
+                    inv_n, row if ROW_SRC else src, p, P, u, v, valid,
+                    Hf, Wf, C, BLOCK_P,
                 )  # fmt: skip
                 keep = fok.to(tl.float32)
             (
@@ -2778,7 +2784,7 @@ def _feat_direct_fallback_v_kernel(  # noqa: PLR0913
     has_live, has_csr,
     BLOCK_P: tl.constexpr, HAS_K2: tl.constexpr, C: tl.constexpr,
     HAS_RAY: tl.constexpr = False, READ_H: tl.constexpr = False,
-    USE_DOT64: tl.constexpr = True,
+    USE_DOT64: tl.constexpr = True, ROW_SRC: tl.constexpr = False,
 ):  # fmt: skip
     """Deterministic per-source ``V`` accumulation for FEAT rows flagged in
     ``bad_ptr`` (FP32 only, no Gram matmuls, zero atomics, supports dense+CSR).
@@ -2907,7 +2913,8 @@ def _feat_direct_fallback_v_kernel(  # noqa: PLR0913
                     else:
                         fok, _, g1x, g1y, _, g2y, _ = _sample_feat(
                             maps_ptr, srcf_ptr, ftgt, fsc_x, fsc_y, cutoff,
-                            inv_n, src, p, P, u, v, valid, Hf, Wf, C, BLOCK_P,
+                            inv_n, row if ROW_SRC else src, p, P, u, v, valid,
+                            Hf, Wf, C, BLOCK_P,
                         )  # fmt: skip
                         keep = fok.to(tl.float32)
                     (
@@ -3247,6 +3254,7 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
     vd_ptr = vdst if need else empty_l
     hbuf = feat.get("handoff_read") if feat is not None else None
     read_h = hbuf is not None
+    row_src = bool(feat is not None and feat.get("row_src", False))
 
     with torch.cuda.device(dev):
         if use_csr:
@@ -3295,7 +3303,8 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
                         fargs[8], fargs[9], P, min_depth, rx, ry, rv, hbuf_arg, nnz,
                         BLOCK_P=block_p, NEED_LAND=True, HAS_K2=has_k2, C=feat_c,
                         VW=vw, SANITIZE=sanitize, HAS_RAY=has_ray, READ_H=read_h,
-                        USE_R5=use_r5, num_stages=1, num_warps=num_warps,
+                        USE_R5=use_r5, ROW_SRC=row_src, num_stages=1,
+                        num_warps=num_warps,
                     )  # fmt: skip
                     if use_r5:
                         _seg_sum_r5_kernel[(mc,)](
@@ -3332,7 +3341,8 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
                         fargs[8], fargs[9], P, min_depth, rx, ry, rv, hbuf_arg, nnz,
                         BLOCK_P=block_p, NEED_LAND=False, HAS_K2=has_k2, C=feat_c,
                         VW=vw, SANITIZE=sanitize, HAS_RAY=has_ray, READ_H=read_h,
-                        USE_R5=use_r5, num_stages=1, num_warps=num_warps,
+                        USE_R5=use_r5, ROW_SRC=row_src, num_stages=1,
+                        num_warps=num_warps,
                     )  # fmt: skip
                     if use_r5:
                         if mc > row32.shape[0]:
@@ -3387,7 +3397,7 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
                     min_depth, rx, ry, rv, hbuf_arg, m_stride, BLOCK_P=block_p,
                     NEED_LAND=True, HAS_K2=has_k2, HAS_LIVE=has_live, C=feat_c, VW=vw,
                     SANITIZE=sanitize, HAS_RAY=has_ray, READ_H=read_h, USE_R5=use_r5,
-                    num_stages=1, num_warps=num_warps,
+                    ROW_SRC=row_src, num_stages=1, num_warps=num_warps,
                 )  # fmt: skip
                 if use_r5:
                     hc, gc = _unpack_sym6(Hb_c[:mc].sum(1))
@@ -3413,7 +3423,7 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
                     min_depth, rx, ry, rv, hbuf_arg, m_stride, BLOCK_P=block_p,
                     NEED_LAND=False, HAS_K2=has_k2, HAS_LIVE=has_live, C=feat_c, VW=vw,
                     SANITIZE=sanitize, HAS_RAY=has_ray, READ_H=read_h, USE_R5=use_r5,
-                    num_stages=1, num_warps=num_warps,
+                    ROW_SRC=row_src, num_stages=1, num_warps=num_warps,
                 )  # fmt: skip
                 if use_r5:
                     hc, gc = _unpack_sym6(Hb_c[:mc].sum(1))
@@ -3453,7 +3463,7 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
                 int(has_live), int(use_csr),
                 BLOCK_P=32 if use_dot64 else 8, HAS_K2=has_k2, C=feat_c,
                 HAS_RAY=has_ray, READ_H=read_h, USE_DOT64=use_dot64,
-                num_stages=1, num_warps=4,
+                ROW_SRC=row_src, num_stages=1, num_warps=4,
             )  # fmt: skip
             if need and n_seg > 0 and P > 0:
                 for s0 in range(0, n_seg, 65532):
@@ -3465,7 +3475,7 @@ def lm_rows_feat_pose_tgt_triton(  # noqa: PLR0913
                         csr_off, csr_p, row_free, rx, ry, rv, fb_hbuf, fb_hstride,
                         int(has_live), int(use_csr),
                         BLOCK_P=128, HAS_K2=has_k2, C=feat_c,
-                        HAS_RAY=has_ray, READ_H=read_h,
+                        HAS_RAY=has_ray, READ_H=read_h, ROW_SRC=row_src,
                         num_stages=1, num_warps=4,
                     )  # fmt: skip
     return H_full, g_full

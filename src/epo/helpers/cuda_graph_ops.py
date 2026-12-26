@@ -46,6 +46,7 @@ here runs under :func:`gc_paused`.
 
 import contextlib
 import gc
+import types
 import weakref
 
 import torch
@@ -69,7 +70,78 @@ def gc_paused():
             gc.enable()
 
 
+def release_captured_graph(fn) -> None:
+    """Break ``make_graphed_callables`` reference cycles and reset its graphs.
+
+    Clears generated closure cells and the dynamic ``autograd.Function``
+    ``_backward_cls`` / ``_forward_cls`` link so captured graphs, private pools
+    and static tensors free immediately by refcounting, without ``gc.collect()``.
+    """
+    seen, stack = set(), [fn]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, torch.cuda.CUDAGraph):
+            obj.reset()
+        elif isinstance(obj, type) and issubclass(obj, torch.autograd.Function):
+            bwd = getattr(obj, "_backward_cls", None)
+            for attr in ("forward", "backward", "_backward_cls"):
+                val = obj.__dict__.get(attr)
+                if attr != "_backward_cls" and val is not None:
+                    stack.append(getattr(val, "__func__", val))
+                with contextlib.suppress(AttributeError, TypeError):
+                    delattr(obj, attr)
+            with contextlib.suppress(AttributeError, TypeError):
+                if bwd is not None:
+                    delattr(bwd, "_forward_cls")
+        elif isinstance(obj, types.MethodType) and isinstance(obj.__self__, type):
+            if issubclass(obj.__self__, torch.autograd.Function):
+                stack.append(obj.__self__)
+        elif isinstance(obj, types.FunctionType) and obj.__closure__:
+            for name, cell in zip(
+                obj.__code__.co_freevars, obj.__closure__, strict=True
+            ):
+                if name in ("orig_fwd", "func"):
+                    continue
+                with contextlib.suppress(ValueError):
+                    stack.append(cell.cell_contents)
+                    cell.cell_contents = None
+
+
 _CAPTURE_STREAM = None
+
+
+def _check_capture_headroom(device, probe_bytes: int = 16 << 20) -> None:
+    """Probe free CUDA memory before entering a CUDA-graph capture.
+
+    Allocating and freeing a small buffer tests physical VRAM, per-process
+    memory-fraction caps and fragmentation simultaneously, raising a catchable
+    ``torch.OutOfMemoryError`` before ``CUDAGraph::capture_begin``.
+    """
+    if probe_bytes <= 0 or device is None or not torch.cuda.is_available():
+        return
+    dev = (
+        torch.device("cuda", device)
+        if isinstance(device, int)
+        else torch.device(device)
+    )
+    if dev.type != "cuda":
+        return
+    probe = torch.empty(probe_bytes, dtype=torch.uint8, device=dev)
+    del probe
+
+
+def _capture_device(module: nn.Module, samples):
+    """Return the device for a module capture, or ``None`` if unavailable."""
+    for tensor in samples:
+        if torch.is_tensor(tensor):
+            return tensor.device
+    with contextlib.suppress(AttributeError):
+        for param in module.parameters():
+            return param.device
+    return torch.cuda.current_device() if torch.cuda.is_available() else None
 
 
 @contextlib.contextmanager
@@ -92,9 +164,11 @@ def capture(graph, capture_error_mode="global"):
     if _CAPTURE_STREAM is None:
         _CAPTURE_STREAM = torch.cuda.Stream()
     torch.cuda.synchronize()
-    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    device = torch.cuda.current_device()
+    total = torch.cuda.get_device_properties(device).total_memory
     if torch.cuda.memory_reserved() > total // 2:
         torch.cuda.empty_cache()
+    _check_capture_headroom(device)
     with gc_paused(), torch.cuda.stream(_CAPTURE_STREAM):
         graph.capture_begin(capture_error_mode=capture_error_mode)
         try:
@@ -196,6 +270,7 @@ def capture_forward_backward(module: nn.Module, sample_args=(), autocast_dtype=N
         try:
             # PyTorch's built-in warm-up uses a fresh stream on every capture.
             _warm_up_forward_backward(module, samples)
+            _check_capture_headroom(_capture_device(module, samples))
             torch.cuda.make_graphed_callables(module, samples, num_warmup_iters=0)
             return module.forward
         finally:

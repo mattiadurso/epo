@@ -1,4 +1,4 @@
-"""The mutual nearest-edge check of ``forward(mutual_check=...)``, on CPU.
+"""The mutual nearest-edge check of ``SolverConfig(mutual_check=...)``, on CPU.
 
 A two-camera scene with a pure sideways baseline over a fronto-parallel
 plane: every edge moves by ``f b / Z`` px between the images, so an edge with
@@ -96,7 +96,7 @@ def test_threshold_grows_with_the_baseline():
 
 
 def _lm(geo, rows, maps):
-    """A bare ``EPOLM`` holding just what ``_mutual_check`` / ``_release`` read."""
+    """A bare ``EPOLM`` holding just what ``_mutual_check`` reads."""
     lm = object.__new__(EPOLM)
     lm.intrinsics = SimpleNamespace(k_params=geo["k_params"], aspect=torch.ones(1))
     lm.edges_padded = SimpleNamespace(params=geo["edges"])
@@ -107,7 +107,6 @@ def _lm(geo, rows, maps):
     lm.image_id_map = {"b.jpg": 1, "a.jpg": 0}
     lm.images = {"a.jpg": {"depth": maps[0]}, "b.jpg": {"depth": maps[1]}}
     lm._rows = rows
-    lm._last_drop = None
     return lm
 
 
@@ -121,23 +120,6 @@ def test_mutual_check_drops_in_place():
     assert lm.pad_masks.params is pad
     assert frac == (n_valid - int(pad.sum())) / n_valid == 0.5
     assert not bool((pad[0] & _line_mask(0, 30.0)).any())
-
-
-def test_release_undoes_the_check_and_keeps_the_median_depth():
-    """``EPOLM._release``: the dropped edges count again, ``a`` is per-image medians."""
-    params, geo, rows, maps = _scene()
-    lm = _lm(geo, rows, maps)
-    pad = lm.pad_masks.params
-    full = pad.clone()
-    params["a"] = torch.linspace(-0.2, 0.3, pad.numel()).reshape(pad.shape)
-    lm._mutual_check(params, {})
-    kept = pad.clone()
-    out = lm._release(params)
-    assert lm.pad_masks.params is pad and torch.equal(pad, full)
-    for i in range(pad.shape[0]):
-        med = params["a"][i][kept[i]].median()
-        assert torch.equal(out["a"][i], torch.full_like(out["a"][i], float(med)))
-    assert lm._last_drop is None and out["q"] is params["q"]
 
 
 def _aspect_scene():

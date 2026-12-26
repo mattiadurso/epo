@@ -730,8 +730,7 @@ def test_feature_stage_search_policy():
             "scale": prev_s,
             "probe": None,
         }
-        opts = {"line_search": True, "lambda_update": True, "lambda_min": 1e-7}
-        acc, _ = d._lm_step(st, None, False, {}, opts)
+        acc, _ = d._lm_step(st, None, False, {})
         assert not acc
         assert st["scale"] == expect_s
         assert st["lam"] == pytest.approx(1.0)
@@ -751,13 +750,7 @@ def test_feature_stage_search_policy():
         "scale": 1.0,
         "probe": None,
     }
-    acc_dt, _ = d_dt._lm_step(
-        st_dt,
-        None,
-        False,
-        {},
-        {"line_search": True, "lambda_update": True, "lambda_min": 1e-7},
-    )
+    acc_dt, _ = d_dt._lm_step(st_dt, None, False, {})
     assert not acc_dt
     assert st_dt["scale"] == 1 / 64
     assert d_dt.probed[-1] == 1 / 64
@@ -817,13 +810,7 @@ def test_feature_stage_search_policy():
         "probe": None,
         "check": bad_check,
     }
-    acc_def, _ = d_def._lm_step(
-        st_def,
-        None,
-        False,
-        {},
-        {"line_search": True, "lambda_update": True, "lambda_min": 1e-7},
-    )
+    acc_def, _ = d_def._lm_step(st_def, None, False, {})
     assert not acc_def
     assert ps_def["N_discard"] == 1
     assert ps_def["N_resolve"] == 1
@@ -952,7 +939,6 @@ def test_edge_list_zero_once_v_live_and_m3():
                 "cutoff_buf": torch.empty(rows["src"].shape[0], device="cuda"),
             }
             self.dtype = torch.float32
-            self.lm_compiled = False
             self.sampled_depth = type("_D", (), {"min_depth": MIN_DEPTH})()
             self._use_triton = use_triton
             self._fail = fail
@@ -1210,8 +1196,6 @@ def test_m2_handoff_parity_and_ownership():
             self.seen_hr.append(self._fstage.get("handoff_read") is not None)
             return torch.tensor(0.0), None, None, None
 
-    opts = {"line_search": True, "lambda_update": True, "lambda_min": 1e-7}
-
     def _st(s=1.0, chk=None):
         st = {
             "params": {"x": torch.zeros(1)},
@@ -1230,7 +1214,7 @@ def test_m2_handoff_parity_and_ownership():
     # Case 1: initial improves, expand fails -> HIT (buf intact), single-use -> 2nd MISS.
     d = _DummyHO(lambda s: 4.0 if s == 1.0 else 6.0)
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc
     d._jacobian(st["params"], True, st["probe"], {})
     d._jacobian(st["params"], True, st["probe"], {})
@@ -1239,7 +1223,7 @@ def test_m2_handoff_parity_and_ownership():
     # Case 2: initial improves, expand SUCCEEDS (write_h=False) -> MISS (no stale s=1!).
     d = _DummyHO(lambda s: 4.0 if s == 1.0 else (3.0 if s == 2.0 else 6.0))
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc and st["scale"] == 2.0
     d._jacobian(st["params"], True, st["probe"], {})
     assert d.seen_hr == [False]
@@ -1247,7 +1231,7 @@ def test_m2_handoff_parity_and_ownership():
     # Case 3: initial fails, shrink succeeds (write_h=True) -> HIT!
     d = _DummyHO(lambda s: 6.0 if s >= 1.0 else 4.0)
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc and st["scale"] == 0.5
     d._jacobian(st["params"], True, st["probe"], {})
     assert d.seen_hr == [True]
@@ -1255,7 +1239,7 @@ def test_m2_handoff_parity_and_ownership():
     # Case 4: deferred check fails -> invalidated, eager re-solve succeeds -> HIT!
     d = _DummyHO(lambda s: 4.0 if s == 1.0 else 6.0)
     st = _st(1.0, chk=torch.tensor([1.0, 1.0, 1.0], dtype=torch.float64))
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc
     d._jacobian(st["params"], True, st["probe"], {})
     assert d.seen_hr == [True]
@@ -1263,7 +1247,7 @@ def test_m2_handoff_parity_and_ownership():
     # Case 5: pass_id bump between accept and _jacobian -> MISS!
     d = _DummyHO(lambda s: 4.0 if s == 1.0 else 6.0)
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc
     d._fstage["handoff"]["pass_id"] += 1
     d._jacobian(st["params"], True, st["probe"], {})
@@ -1272,7 +1256,7 @@ def test_m2_handoff_parity_and_ownership():
     # Case 6: rejected step -> invalidated (MISS!).
     d = _DummyHO(lambda _s: 10.0)
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert not acc
     assert d._fstage["handoff"]["acc_gen"] == -1
     assert d._fstage["handoff"]["buf_gen"] == -1
@@ -1283,7 +1267,7 @@ def test_m2_handoff_parity_and_ownership():
     d = _DummyHO(lambda s: 4.0 if s == 1.0 else 6.0)
     d._fstage["list"] = {"idx": torch.zeros(1, 1)}
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc
     d._jacobian(st["params"], True, st["probe"], {})
     assert d.seen_hr == [False]
@@ -1292,7 +1276,7 @@ def test_m2_handoff_parity_and_ownership():
     d = _DummyHO(lambda s: 4.0 if s == 1.0 else 6.0)
     d._fstage["list"] = {"csr_p": torch.zeros(1, dtype=torch.int32)}
     st = _st(1.0)
-    acc, _ = d._lm_step(st, None, False, {}, opts)
+    acc, _ = d._lm_step(st, None, False, {})
     assert acc
     d._jacobian(st["params"], True, st["probe"], {})
     assert d.seen_hr == [True]
@@ -2352,8 +2336,6 @@ def test_wave33_feature_stage_lifecycle_reloc_vram_and_rollback(monkeypatch):
         d.dtype = torch.float32
         d.num_images = N
         d.images = {}
-        d.lm_backend = "triton"
-        d.lm_compiled = False
         d._rows = {k: v for k, v in rows.items()}
         d._rows["groups"] = [(slice(0, M), 0, N, True)]
         d.images_hw = SimpleNamespace(params=geo["hw"].clone())
@@ -2376,7 +2358,7 @@ def test_wave33_feature_stage_lifecycle_reloc_vram_and_rollback(monkeypatch):
         d._fprefetch = None
         d.last_stage_info = {}
         d._sync = lambda: None
-        d._drop_graphs = lambda: None
+        d._drop_graphs = lambda keep_land=False: None
         d._triton_rows = lambda: True
         d._geo = lambda: {**geo, "feat": d._fstage}
         return d
@@ -2543,7 +2525,6 @@ def test_wave33_feature_stage_lifecycle_reloc_vram_and_rollback(monkeypatch):
     # 1d. Non-power-of-two channels=5 cleanly switches _triton_rows() -> False
     #     so _feature_stage falls back to Torch instead of KeyError('c').
     d_ch5 = _make_dummy()
-    d_ch5.depth_mode = "pixel"
     d_ch5._triton_rows = epolm_mod.EPOLM._triton_rows.__get__(d_ch5, epolm_mod.EPOLM)
     maps5, hw5 = real_dfm(
         fake_imgs, channels=5, fit_images=2, fit_pixels=128, seed=0,
@@ -2623,7 +2604,6 @@ def test_wave33_feature_stage_lifecycle_reloc_vram_and_rollback(monkeypatch):
         )
     assert d2._fstage is None
     assert d2._hold_intr is False
-    assert d2.lm_backend == "triton"
     assert d2._rows["groups"] is orig_groups
     assert d2._prior_on is False
     # Subsequent solve on the same instance succeeds cleanly.
@@ -2702,15 +2682,19 @@ def test_wave33_real_cuda_end_to_end_graph_handoff_and_ch5():
             cx={"value": None, "optim": False},
             cy={"value": None, "optim": False},
         )
+        from epo import SolverConfig
+
         epo.frames = [im.clone() for im in frames]
         epo(
-            clamp_max=(3.0,),
-            huber_delta=0.5,
-            max_num_iterations=6,
-            photometric=False,
-            restart_last=0,
-            fine_edges=None,
-            anneal=0,
+            SolverConfig(
+                clamp_max=(3.0,),
+                huber_delta=0.5,
+                max_num_iterations=6,
+                photometric=False,
+                restart_last=0,
+                fine_edges=None,
+                anneal=0,
+            ),
             feature_stage=fcfg,
         )
         return epo
@@ -2749,7 +2733,6 @@ def test_wave33_real_cuda_end_to_end_graph_handoff_and_ch5():
     # 2. Non-power-of-two channels=5 falls back cleanly to Torch (no KeyError 'c').
     epo_ch5 = _run_cfg({"channels": 5, "max_iters": 2})
     assert epo_ch5._fstage is None
-    assert epo_ch5.lm_backend == "triton"  # restored by finally
     assert np.isfinite(epo_ch5.lm_params["q"].detach().cpu().numpy()).all()
     del epo_ch5
 

@@ -15,6 +15,7 @@ import torch
 
 from epo.epo import EDGE_BATCH_SIZE
 from epo.extractors.canny import CannyEdgeDetector
+from epo.helpers.cuda_graph_ops import release_captured_graph
 from epo.helpers.load import (
     also_entry,
     load_and_preprocess_depths,
@@ -123,7 +124,7 @@ def _host_fine_grey(names, sizes, host_budget, stack_saving):
     return FineGrey(images)
 
 
-def reextract_edges(epo, detector_params, *, on_batch=None):
+def reextract_edges(epo, detector_params, *, on_batch=None, max_edges=None):
     """Replace ``epo``'s edges with those of a Canny with ``detector_params``.
 
     ``detector_params`` overrides the construction's detector parameters key
@@ -136,6 +137,7 @@ def reextract_edges(epo, detector_params, *, on_batch=None):
     Mirrors ``EPO.__init__`` (epo.py): its ``detector == "canny"`` branch and
     the stacking of the per-image tensors; keep them in step.
     ``on_batch`` is forwarded to the edge extractor's batch loop.
+    ``max_edges`` lowers the edge cap for this extraction only.
 
     Raises:
         ValueError: If ``epo`` was not built with the Canny detector.
@@ -148,7 +150,8 @@ def reextract_edges(epo, detector_params, *, on_batch=None):
         hysteresis=p["hysteresis"], kernel_size=p["kernel_size"],
         sigma=p["sigma"], device=epo.device, verbose=epo.verbose,
     )  # fmt: skip
-    epo.max_edges = epo.max_edges_points
+    cap = epo.max_edges_points
+    epo.max_edges = cap if max_edges is None else min(cap, max_edges)
     epo.rng.manual_seed(epo.seed)
     epo._extract_edges(on_batch=on_batch)
     epo._compute_distance_fields()
@@ -167,9 +170,9 @@ def _restack_edges(epo):
     epo.pad_masks = BaseModule(ids, stack("pad_mask").bool(), dev)
     epo.dt_fields = BaseModule(ids, stack("dt_field").to(epo.dtype)[:, None], dev)
     depth = stack("sampled_depth").to(epo.dtype)
-    per_pixel = epo.depth_mode == "pixel"
-    epo.sampled_depth = make_depth_module(epo, per_pixel, grad=False, depth=depth)
+    epo.sampled_depth = make_depth_module(epo, True, grad=False, depth=depth)
     # The warm start's captured graph holds the old edge tensors.
+    release_captured_graph(getattr(epo, "_geometry_graph", None))
     epo._geometry_graph = None
 
 
