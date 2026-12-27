@@ -40,6 +40,7 @@ class _Stored(torch.nn.Module):
 @torch.no_grad()
 def encode(network, frames):
     """The encoder's patch tokens ``(N, P, C)`` of frames ``(N, 3, H, W)``."""
+    network._join_warm_up()
     aggregator = network.model.aggregator
     x = ((frames[None] - aggregator._resnet_mean) / aggregator._resnet_std)[0]
     with torch.autocast("cuda", dtype=torch.bfloat16):

@@ -145,3 +145,60 @@ def test_qk_norm_rope_without_norm_bit_exact(nhd):
     k_out = qk_norm_rope(qkv, 1, None, H, (sin, cos), nhd=nhd)
     assert torch.equal(q_ref, q_out)
     assert torch.equal(k_ref, k_out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("train_mode", [True, False])
+def test_fused_rope_and_blocks_preserve_qk_gradients(train_mode):
+    """Grad-enabled runs fall back cleanly even when rope + blocks are both wrapped."""
+    torch.manual_seed(3)
+    model = LoopMap().cuda()
+    _zero_bias_masks(model)
+    model.train(train_mode)
+    x = torch.rand(1, 1, 3, 128, 128, device="cuda")
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        model.image_encoder(x).sum().backward()
+    blk0 = model.image_encoder.patch_embed.blocks[0]
+    ref_grad = blk0.attn.qkv.weight.grad.clone()
+
+    model.zero_grad()
+    _use_fused_rope(model, layers_pkg="loopmap.models.layers")
+    _use_fused_blocks(
+        model,
+        sage=False,
+        layers_pkg="loopmap.models.layers",
+        in_place_register_blocks=False,
+    )
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        model.image_encoder(x).sum().backward()
+    got_grad = blk0.attn.qkv.weight.grad
+    q_g, k_g, v_g = got_grad.chunk(3, dim=0)
+    assert q_g.norm().item() > 0.0
+    assert k_g.norm().item() > 0.0
+    assert v_g.norm().item() > 0.0
+    assert torch.equal(ref_grad, got_grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_fast_fused_block_casts_masked_qkv_and_fuses_outside_autocast():
+    """``fast=True`` casts ``LinearKMaskedBias`` to bf16 and fuses outside autocast."""
+    torch.manual_seed(4)
+    model = LoopMap().cuda().eval()
+    _zero_bias_masks(model)
+    _use_fused_blocks(
+        model,
+        sage=False,
+        layers_pkg="loopmap.models.layers",
+        in_place_register_blocks=False,
+        fast=True,
+    )
+    blk0 = model.image_encoder.patch_embed.blocks[0]
+    assert blk0.attn.qkv.weight.dtype == torch.bfloat16
+
+    x = torch.randn(2, 16, 1024, device="cuda", dtype=torch.float32)
+    with torch.inference_mode():
+        out_no_ac = blk0(x)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out_ac = blk0(x)
+    assert torch.equal(out_no_ac, out_ac)

@@ -307,3 +307,93 @@ def test_vggt_omega_sm75_skips_bf16_weight_cast(monkeypatch):
         in_place_register_blocks=False,
     )
     assert lin.weight.dtype == torch.float32
+
+
+def test_reloc_encode_joins_warmup_before_patch_embed():
+    """``reloc.encoding.encode`` joins the warmup thread before touching the model."""
+    from epo.reloc import encoding
+
+    order = []
+
+    def join_warm_up():
+        order.append("join")
+
+    def patch_embed(x):
+        order.append("encode")
+        return {"x_norm_patchtokens": x}
+
+    one = torch.ones(1, 3, 1, 1)
+    aggregator = SimpleNamespace(
+        _resnet_mean=one, _resnet_std=one, patch_embed=patch_embed
+    )
+    network = SimpleNamespace(
+        model=SimpleNamespace(aggregator=aggregator), _join_warm_up=join_warm_up
+    )
+    encoding.encode(network, torch.zeros(2, 3, 4, 4))
+    assert order == ["join", "encode"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_fast_bf16_casts_linear_k_masked_bias_and_skips_quantized(monkeypatch):
+    """``fast=True`` casts ``LinearKMaskedBias`` to bf16 but skips quantized subclasses."""
+    import sys
+
+    from epo.wrapper import vggt_omega_wrapper as vw
+
+    class FakeMaskedQKV(torch.nn.Linear):
+        pass
+
+    class FakeQuantizedLinear(FakeMaskedQKV):
+        pass
+
+    qkv = FakeMaskedQKV(1024, 3072).cuda()
+    proj = FakeQuantizedLinear(1024, 1024).cuda()
+    fc1 = torch.nn.Linear(1024, 4096).cuda()
+    fc2 = torch.nn.Linear(4096, 1024).cuda()
+    blk = SimpleNamespace(
+        attn=SimpleNamespace(
+            qkv=qkv,
+            proj=proj,
+            use_qk_norm=False,
+            num_heads=16,
+            compute_attention=lambda qkv, attn_bias=None, rope=None: qkv,
+        ),
+        mlp=SimpleNamespace(fc1=fc1, fc2=fc2),
+        norm1=torch.nn.LayerNorm(1024).cuda(),
+        norm2=torch.nn.LayerNorm(1024).cuda(),
+        ls1=torch.nn.Identity(),
+        ls2=torch.nn.Identity(),
+        _forward_list=lambda x, rope_list=None: x,
+    )
+    fake_pkg = SimpleNamespace(
+        attention=SimpleNamespace(
+            SelfAttention=type(blk.attn), LinearKMaskedBias=FakeMaskedQKV
+        ),
+        block=SimpleNamespace(SelfAttentionBlock=type(blk)),
+        layer_scale=SimpleNamespace(LayerScale=torch.nn.Module),
+    )
+    monkeypatch.setitem(sys.modules, "fake_layers_qkv", fake_pkg)
+    monkeypatch.setitem(sys.modules, "fake_layers_qkv.attention", fake_pkg.attention)
+    monkeypatch.setitem(sys.modules, "fake_layers_qkv.block", fake_pkg.block)
+    monkeypatch.setitem(
+        sys.modules, "fake_layers_qkv.layer_scale", fake_pkg.layer_scale
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 9))
+    model = SimpleNamespace(
+        aggregator=SimpleNamespace(
+            patch_embed=SimpleNamespace(blocks=()),
+            frame_blocks=(blk,),
+            inter_frame_blocks=(),
+        )
+    )
+    vw._use_fused_blocks(
+        model,
+        sage=False,
+        layers_pkg="fake_layers_qkv",
+        fast=True,
+        in_place_register_blocks=False,
+    )
+    assert qkv.weight.dtype == torch.bfloat16
+    assert fc1.weight.dtype == torch.bfloat16
+    assert fc2.weight.dtype == torch.bfloat16
+    assert proj.weight.dtype == torch.float32

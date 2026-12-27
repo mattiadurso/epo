@@ -166,12 +166,16 @@ def _use_fused_rope(model, layers_pkg: str = "vggt_omega.models.layers") -> None
 
         def compute_attention(qkv, attn_bias=None, rope=None):
             ok = (
-                rope is not None
+                not attn.training
+                and not torch.is_grad_enabled()
+                and rope is not None
                 and attn_bias is None
                 and torch.is_autocast_enabled("cuda")
                 and torch.get_autocast_dtype("cuda") == torch.bfloat16
                 and qkv.dtype == torch.bfloat16
                 and rope[0].dtype == torch.float32
+                and rope[1].dtype == torch.float32
+                and rope[0].ndim == 2
             )
             if not ok:
                 return orig(qkv, attn_bias=attn_bias, rope=rope)
@@ -297,7 +301,14 @@ def _use_fused_blocks(
     """
     import importlib
 
-    SelfAttention = importlib.import_module(f"{layers_pkg}.attention").SelfAttention
+    attn_mod = importlib.import_module(f"{layers_pkg}.attention")
+    SelfAttention = attn_mod.SelfAttention
+    LinearKMaskedBias = getattr(attn_mod, "LinearKMaskedBias", None)
+    linear_types = (
+        (torch.nn.Linear, LinearKMaskedBias)
+        if LinearKMaskedBias is not None
+        else (torch.nn.Linear,)
+    )
     SelfAttentionBlock = importlib.import_module(
         f"{layers_pkg}.block"
     ).SelfAttentionBlock
@@ -345,19 +356,20 @@ def _use_fused_blocks(
         def _forward_list(x_list, rope_list=None):
             if rope_list is None:
                 rope_list = [None] * len(x_list)
-            if (
-                blk.training
-                or not bf16_autocast()
-                or any(
-                    x.dtype not in (torch.float32, torch.bfloat16)
-                    or not x.is_contiguous()
-                    or x.shape[-1] != 1024
-                    for x in x_list
-                )
-            ):
-                if cast_bf16 and not bf16_autocast() and x_list and x_list[0].is_cuda:
+            need_grad = blk.training or torch.is_grad_enabled()
+            if not bf16_autocast():
+                if cast_bf16 and x_list and x_list[0].is_cuda:
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                        return orig(x_list, rope_list=rope_list)
+                        if need_grad:
+                            return orig(x_list, rope_list=rope_list)
+                        return _forward_list(x_list, rope_list=rope_list)
+                return orig(x_list, rope_list=rope_list)
+            if need_grad or any(
+                x.dtype not in (torch.float32, torch.bfloat16)
+                or not x.is_contiguous()
+                or x.shape[-1] != 1024
+                for x in x_list
+            ):
                 return orig(x_list, rope_list=rope_list)
             out = []
             for x, rope in zip(x_list, rope_list, strict=True):
@@ -386,6 +398,7 @@ def _use_fused_blocks(
         def compute_attention(qkv, attn_bias=None, rope=None):
             if (
                 attn.training
+                or torch.is_grad_enabled()
                 or attn_bias is not None
                 or not bf16_autocast()
                 or qkv.dtype != torch.bfloat16
@@ -454,7 +467,7 @@ def _use_fused_blocks(
                 wrap_block(blk, cast_bf16=cast_bf16)
                 if cast_bf16:
                     for lin in (blk.attn.qkv, blk.attn.proj, blk.mlp.fc1, blk.mlp.fc2):
-                        if type(lin) is torch.nn.Linear:
+                        if type(lin) in linear_types and lin.weight.is_floating_point():
                             lin.to(torch.bfloat16)
             a = blk.attn
             if (
