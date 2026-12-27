@@ -161,10 +161,11 @@ def residual(x, y, gamma=None):
 @triton.jit
 def _qk_kernel(
     qkv_ptr, w_ptr, b_ptr, sin_ptr, cos_ptr, out_ptr, n_tok, N, prefix, which, eps,
-    H: tl.constexpr, TOK: tl.constexpr, HAS_ROPE: tl.constexpr, NHD: tl.constexpr,
+    H: tl.constexpr, TOK: tl.constexpr, HAS_NORM: tl.constexpr,
+    HAS_ROPE: tl.constexpr, NHD: tl.constexpr,
 ):  # fmt: skip
-    """Per-head LayerNorm (64 wide) of ``q`` or ``k`` (``which`` 0 / 1) read
-    straight from the ``qkv`` linear's ``(B, N, 3, H, 64)`` output, RoPE on
+    """Optional per-head LayerNorm (64 wide) of ``q`` or ``k`` (``which`` 0 / 1)
+    read straight from the ``qkv`` linear's ``(B, N, 3, H, 64)`` output, RoPE on
     the tokens from ``prefix`` on when ``HAS_ROPE`` (as
     :func:`triton_dev.wrapper.vggt_omega_wrapper.rope_bf16_triton`), cast
     to bfloat16, written ``(B, H, N, 64)`` contiguous (``(B, N, H, 64)``
@@ -184,25 +185,30 @@ def _qk_kernel(
     x = tl.load(qkv_ptr + src[:, None] + d[None, :], mask=lr[:, None], other=0.0).to(
         tl.float32
     )  # [R, 64]
-    # thread j < 16 holds x[:, 4j .. 4j + 3]
-    xa, xb = tl.split(
-        tl.permute(tl.reshape(x, [R, 16, 2, 2]), (0, 1, 3, 2))
-    )  # a = 0 / 1 -> elements 0,1 / 2,3
-    x0, x1 = tl.split(xa)
-    x2, x3 = tl.split(xb)
-    m = tl.zeros([R, 16], tl.float32)
-    s = tl.zeros([R, 16], tl.float32)
-    c = tl.zeros([R, 16], tl.float32)
-    m, s, c = _online(m, s, c, x0)
-    m, s, c = _online(m, s, c, x1)
-    m, s, c = _online(m, s, c, x2)
-    m, s, c = _online(m, s, c, x3)
-    m, s, c = _fold(m, s, c, R, 16)
-    m, s, c = _fold(m, s, c, R, 8)
-    m, s, c = _fold(m, s, c, R, 4)
-    m, s, c = _fold(m, s, c, R, 2)  # [R, 1]
-    rstd = tl.math.rsqrt(tl.math.div_rn(s, 64.0) + eps)
-    y = tl.fma(tl.load(w_ptr + d)[None, :], rstd * (x - m), tl.load(b_ptr + d)[None, :])
+    if HAS_NORM:
+        # thread j < 16 holds x[:, 4j .. 4j + 3]
+        xa, xb = tl.split(
+            tl.permute(tl.reshape(x, [R, 16, 2, 2]), (0, 1, 3, 2))
+        )  # a = 0 / 1 -> elements 0,1 / 2,3
+        x0, x1 = tl.split(xa)
+        x2, x3 = tl.split(xb)
+        m = tl.zeros([R, 16], tl.float32)
+        s = tl.zeros([R, 16], tl.float32)
+        c = tl.zeros([R, 16], tl.float32)
+        m, s, c = _online(m, s, c, x0)
+        m, s, c = _online(m, s, c, x1)
+        m, s, c = _online(m, s, c, x2)
+        m, s, c = _online(m, s, c, x3)
+        m, s, c = _fold(m, s, c, R, 16)
+        m, s, c = _fold(m, s, c, R, 8)
+        m, s, c = _fold(m, s, c, R, 4)
+        m, s, c = _fold(m, s, c, R, 2)  # [R, 1]
+        rstd = tl.math.rsqrt(tl.math.div_rn(s, 64.0) + eps)
+        y = tl.fma(
+            tl.load(w_ptr + d)[None, :], rstd * (x - m), tl.load(b_ptr + d)[None, :]
+        )
+    else:
+        y = x
     if HAS_ROPE:
         n = tl.reshape(tl.broadcast_to((tok % N)[:, None], [TOK, H]), [R])
         t = tl.maximum(n - prefix, 0)
@@ -230,27 +236,31 @@ def _qk_kernel(
 
 def qk_norm_rope(qkv, which, norm, H, rope=None, tok_per_prog=4, nhd=False):
     """``q`` (``which=0``) or ``k`` (1) of ``qkv`` (bfloat16 ``(B, N, 3 H
-    64)``, contiguous) after the attention's ``q_norm`` / ``k_norm``, the
-    RoPE when ``rope=(sin, cos)`` and the cast to bfloat16, as a ``(B, H,
-    N, 64)`` tensor: contiguous, as the model's chain leaves it, or with
-    ``nhd`` a view of ``(B, N, H, 64)`` memory (the layout FlashAttention
-    reads and writes; same values).
+    64)``, contiguous) after the optional ``q_norm`` / ``k_norm`` (``norm=None``
+    skips normalization), the RoPE when ``rope=(sin, cos)`` and the cast to
+    bfloat16, as a ``(B, H, N, 64)`` tensor: contiguous, as the model's chain
+    leaves it, or with ``nhd`` a view of ``(B, N, H, 64)`` memory (the layout
+    FlashAttention reads and writes; same values).
     """
     B, N, _ = qkv.shape
     shape = (B, N, H, 64) if nhd else (B, H, N, 64)
     out = torch.empty(shape, device=qkv.device, dtype=torch.bfloat16)
     n_tok = B * N
+    has_norm = norm is not None
+    w = norm.weight if has_norm else qkv
+    b = norm.bias if has_norm else qkv
+    eps = norm.eps if has_norm else 0.0
     if rope is not None:
         sin, cos = rope
         sin, cos, prefix = sin.contiguous(), cos.contiguous(), N - sin.shape[0]
     else:
-        sin = cos = norm.weight
+        sin = cos = w
         prefix = 0
     with torch.cuda.device(qkv.device):
         _qk_kernel[(triton.cdiv(n_tok, tok_per_prog),)](
-            qkv, norm.weight, norm.bias, sin, cos, out, n_tok, N, prefix, which, norm.eps,
-            H=H, TOK=tok_per_prog, HAS_ROPE=rope is not None, NHD=nhd,
-            enable_fp_fusion=False, num_warps=4,
+            qkv, w, b, sin, cos, out, n_tok, N, prefix, which, eps,
+            H=H, TOK=tok_per_prog, HAS_NORM=has_norm, HAS_ROPE=rope is not None,
+            NHD=nhd, enable_fp_fusion=False, num_warps=4,
         )  # fmt: skip
     return out.transpose(1, 2) if nhd else out
 

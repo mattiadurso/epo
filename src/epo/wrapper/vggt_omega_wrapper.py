@@ -142,7 +142,7 @@ def _install_sparse(model, sparse):
     return install(blocks, agg.patch_token_start, sparse, _sage_dense())
 
 
-def _use_fused_rope(model) -> None:
+def _use_fused_rope(model, layers_pkg: str = "vggt_omega.models.layers") -> None:
     """Apply the rotary position embedding of every attention that has one
     (the DINOv3 patch embedder's 24 blocks and the aggregator's 24 frame
     blocks) in one Triton pass per ``q`` / ``k``
@@ -155,7 +155,9 @@ def _use_fused_rope(model) -> None:
     bit-identical. Calls without RoPE, outside bfloat16 autocast or with
     other dtypes take the original path.
     """
-    from vggt_omega.models.layers.attention import SelfAttention
+    import importlib
+
+    SelfAttention = importlib.import_module(f"{layers_pkg}.attention").SelfAttention
 
     from epo.triton_dev.wrapper.vggt_omega_wrapper import rope_bf16_triton
 
@@ -274,13 +276,14 @@ def _use_fused_blocks(
     float32 residual and the bfloat16 input of ``fc1``; ``x + ls2(mlp)`` in
     one pass. PyTorch runs these as seven kernels (LayerScale multiply,
     residual add, float32 LayerNorm, cast, twice, and the last add).
-    In the attentions with Q/K normalisation (the aggregator's): ``q`` and
-    ``k`` read straight from the ``qkv`` output, LayerNorm per head, RoPE
-    where the block has it, cast to bfloat16 and laid out ``(B, H, N, D)``
-    in one pass each, where PyTorch casts to float32, normalises, and then
-    applies RoPE (``rope_bf16_triton``) or casts back; the attention kernel
-    (SageAttention over ``min_tokens`` in the inter-frame blocks when
-    ``sage``, PyTorch's SDPA otherwise) is the one the unfused model runs.
+    In attentions with Q/K normalisation (the aggregator's) or RoPE (the
+    DINOv3 encoder's, on either ``model.aggregator.patch_embed`` or
+    ``model.image_encoder.patch_embed``): ``q`` and ``k`` read straight from
+    the ``qkv`` output, apply LayerNorm per head when present and RoPE where
+    the block has it, cast to bfloat16 and lay out ``(B, N, H, D)`` in one pass
+    each; the attention kernel (SageAttention over ``min_tokens`` in the
+    inter-frame blocks when ``sage``, PyTorch's SDPA otherwise) is the one the
+    unfused model runs.
     Anything outside that contract (no autocast, other dtypes or layouts,
     training mode) takes the original path.
     ``in_place_register_blocks`` adds :func:`_use_in_place_register_blocks`.
@@ -377,14 +380,25 @@ def _use_fused_blocks(
     def wrap_attention(attn, use_sage):
         orig = attn.compute_attention
         H = attn.num_heads
+        q_norm = attn.q_norm if attn.use_qk_norm else None
+        k_norm = attn.k_norm if attn.use_qk_norm else None
 
         def compute_attention(qkv, attn_bias=None, rope=None):
             if (
-                attn_bias is not None
+                attn.training
+                or attn_bias is not None
                 or not bf16_autocast()
                 or qkv.dtype != torch.bfloat16
                 or not qkv.is_contiguous()
-                or (rope is not None and rope[0].dtype != torch.float32)
+                or (not attn.use_qk_norm and rope is None)
+                or (
+                    rope is not None
+                    and (
+                        rope[0].dtype != torch.float32
+                        or rope[1].dtype != torch.float32
+                        or rope[0].ndim != 2
+                    )
+                )
             ):
                 return orig(qkv, attn_bias=attn_bias, rope=rope)
             B, N, C3 = qkv.shape
@@ -393,8 +407,8 @@ def _use_fused_blocks(
             # writes its output there too and SageAttention runs its "NHD"
             # layout, so the final (B, N, C) reshape is a view, not a copy
             # (same values: neither kernel's arithmetic depends on strides)
-            q = qk_norm_rope(qkv, 0, attn.q_norm, H, rope, nhd=True)
-            k = qk_norm_rope(qkv, 1, attn.k_norm, H, rope, nhd=True)
+            q = qk_norm_rope(qkv, 0, q_norm, H, rope, nhd=True)
+            k = qk_norm_rope(qkv, 1, k_norm, H, rope, nhd=True)
             v = qkv.reshape(B, N, 3, H, C // H)[:, :, 2].transpose(1, 2)
             if use_sage and rope is None and N > min_tokens:
                 x = sageattn(
@@ -410,7 +424,12 @@ def _use_fused_blocks(
     agg = model.aggregator
     if in_place_register_blocks:
         _use_in_place_register_blocks(agg)
-    patch_blocks = getattr(getattr(agg, "patch_embed", None), "blocks", ())
+    patch_embed = getattr(agg, "patch_embed", None)
+    if patch_embed is None:
+        patch_embed = getattr(
+            getattr(model, "image_encoder", None), "patch_embed", None
+        )
+    patch_blocks = getattr(patch_embed, "blocks", ())
     groups = (
         (patch_blocks, False),
         (agg.frame_blocks, False),
@@ -440,11 +459,12 @@ def _use_fused_blocks(
             a = blk.attn
             if (
                 isinstance(a, SelfAttention)
-                and a.use_qk_norm
                 and a.qkv.in_features == 1024
                 and a.num_heads == 16
-                and norm_ok(a.q_norm, 64)
-                and norm_ok(a.k_norm, 64)
+                and (
+                    not a.use_qk_norm
+                    or (norm_ok(a.q_norm, 64) and norm_ok(a.k_norm, 64))
+                )
             ):
                 wrap_attention(a, use_sage)
 

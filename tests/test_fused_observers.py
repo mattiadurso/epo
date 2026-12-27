@@ -6,7 +6,11 @@ import torch
 pytest.importorskip("loopmap")
 from loopmap.models.loopmap import LoopMap  # noqa: E402
 
-from epo.wrapper.vggt_omega_wrapper import _use_fused_blocks  # noqa: E402
+from epo.triton_dev.wrapper.vggt_omega_fused import qk_norm_rope  # noqa: E402
+from epo.wrapper.vggt_omega_wrapper import (  # noqa: E402
+    _use_fused_blocks,
+    _use_fused_rope,
+)
 
 
 def _observe(agg):
@@ -56,3 +60,88 @@ def test_aggregator_states_observable(in_place):
     assert len(states) == 2 * depth
     for kept, snapshot in states:
         assert torch.equal(kept, snapshot)
+
+
+def _zero_bias_masks(model):
+    """Zero NaN-initialized QKV bias masks on fresh random-weight LoopMap models."""
+    for module in model.modules():
+        if getattr(module, "bias_mask", None) is not None:
+            module.bias_mask.zero_()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_loopmap_image_encoder_fused_bit_exact():
+    """``_use_fused_blocks`` fuses LoopMap's 24 ViT-L blocks + RoPE bit-identically."""
+    torch.manual_seed(0)
+    model = LoopMap().cuda().eval()
+    _zero_bias_masks(model)
+    images = torch.rand(1, 2, 3, 208, 304, device="cuda")
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        ref = model.image_encoder(images)
+
+    _use_fused_blocks(
+        model,
+        sage=False,
+        layers_pkg="loopmap.models.layers",
+        in_place_register_blocks=False,
+    )
+    blocks = model.image_encoder.patch_embed.blocks
+    assert all("_forward_list" in b.__dict__ for b in blocks)
+    assert all("compute_attention" in b.attn.__dict__ for b in blocks)
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        out = model.image_encoder(images)
+    assert torch.equal(ref, out)
+
+    # Training mode must fall back cleanly to autograd-capable PyTorch attention.
+    model.train()
+    x = torch.rand(1, 1, 3, 128, 128, device="cuda", requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        y = model.image_encoder(x)
+    y.sum().backward()
+    assert x.grad is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_loopmap_fused_rope_layers_pkg():
+    """``_use_fused_rope`` wraps LoopMap attentions when given ``layers_pkg``."""
+    torch.manual_seed(1)
+    model = LoopMap().cuda().eval()
+    _zero_bias_masks(model)
+    images = torch.rand(1, 2, 3, 208, 304, device="cuda")
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        ref = model.image_encoder(images)
+
+    _use_fused_rope(model, layers_pkg="loopmap.models.layers")
+    blocks = model.image_encoder.patch_embed.blocks
+    assert all("compute_attention" in b.attn.__dict__ for b in blocks)
+
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        out = model.image_encoder(images)
+    assert torch.equal(ref, out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("nhd", [False, True])
+def test_qk_norm_rope_without_norm_bit_exact(nhd):
+    """``qk_norm_rope(..., norm=None)`` matches PyTorch fp32 RoPE bit-for-bit."""
+    from loopmap.models.layers.attention import SelfAttention
+
+    torch.manual_seed(2)
+    B, N, H, D, prefix = 2, 37, 16, 64, 5
+    qkv = torch.randn(B, N, 3 * H * D, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(N - prefix, D, device="cuda", dtype=torch.float32)
+    cos = torch.randn(N - prefix, D, device="cuda", dtype=torch.float32)
+
+    attn = SelfAttention(H * D, num_heads=H, use_qk_norm=False).cuda().eval()
+    q_ref, k_ref, _ = torch.unbind(qkv.reshape(B, N, 3, H, D), 2)
+    q_ref, k_ref = attn.apply_rope(
+        q_ref.transpose(1, 2), k_ref.transpose(1, 2), (sin, cos)
+    )
+
+    q_out = qk_norm_rope(qkv, 0, None, H, (sin, cos), nhd=nhd)
+    k_out = qk_norm_rope(qkv, 1, None, H, (sin, cos), nhd=nhd)
+    assert torch.equal(q_ref, q_out)
+    assert torch.equal(k_ref, k_out)
