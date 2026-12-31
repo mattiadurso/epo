@@ -418,9 +418,9 @@ def _residual_terms(
     keep = valid if feat is None else valid | (feat["mask"] & ok)
     u = torch.where(keep, u, torch.zeros_like(u))
     v = torch.where(keep, v, torch.zeros_like(v))
-    extra = []
+    extra, n_feat = [], None
     if feat is not None:  # the feature points' term (edges have mask False)
-        cost_f, extra = _feature_terms(feat, u, v, feat["mask"] & ok, need_jac)
+        cost_f, extra, n_feat = _feature_terms(feat, u, v, feat["mask"] & ok, need_jac)
 
     if site is not None:  # sub-pixel point-to-tangent (lm_helpers.tangent)
         r, gx, gy, corners = sample_dt_with_corners(dt_fields, tgt_idx, u, v)
@@ -456,6 +456,7 @@ def _residual_terms(
         w = w * pw
     if feat is not None:
         cost_rows = cost_rows + cost_f
+        n_valid = n_valid + n_feat
     geom["u"], geom["v"] = u, v
     return geom, r, w, valid, gx, gy, cost_rows, n_valid, extra
 
@@ -492,7 +493,8 @@ def _feature_terms(feat, u, v, valid, grad=True):
         grad: also the samples (``False``: a cost-only pass, list empty).
 
     Returns:
-        ``cost_rows (m,)`` and the list of two ``(gx, gy, r, valid)``.
+        ``cost_rows (m,)``, the list of two ``(gx, gy, r, valid)`` and
+        ``n_feat (m,)``.
     """
     sx, sy = feat["scale"][:, 0:1], feat["scale"][:, 1:2]
     out = sample_bicubic(
@@ -512,10 +514,8 @@ def _feature_terms(feat, u, v, valid, grad=True):
         fin_r = fin_r & torch.isfinite(gx).all(dim=-1) & torch.isfinite(gy).all(dim=-1)
     valid = valid & fin_r
     n2 = torch.where(valid, (r * r).sum(-1), torch.zeros_like(u))
-    if n_off is None:
-        inv_n = 1.0 / valid.sum(1).clamp(min=1).to(n2.dtype)
-    else:
-        inv_n = 1.0 / (valid.sum(1) + n_off).clamp(min=1).to(n2.dtype)
+    n_feat = valid.sum(1) if n_off is None else valid.sum(1) + n_off
+    inv_n = 1.0 / n_feat.clamp(min=1).to(n2.dtype)
     if feat.get("record") is not None:  # the stage's scale pass
         feat["record"].append(n2[valid].sqrt())
     if feat.get("record_full") is not None:  # and every row's norms
@@ -551,7 +551,7 @@ def _feature_terms(feat, u, v, valid, grad=True):
         )
         cost_rows = (rsum + off_cost) * inv_n
     if not grad:
-        return cost_rows, []
+        return cost_rows, [], n_feat
     w = w * inv_n[:, None]
     fin3 = fin_r[..., None]
     z3 = torch.zeros_like(r)
@@ -559,7 +559,7 @@ def _feature_terms(feat, u, v, valid, grad=True):
     gx = torch.where(fin3, gx, z3)
     gy = torch.where(fin3, gy, z3)
     t1, t2 = whitened_tuples(gx, gy, r, w)
-    return cost_rows, [(*t1, valid), (*t2, valid)]
+    return cost_rows, [(*t1, valid), (*t2, valid)], n_feat
 
 
 def lm_row_terms(

@@ -118,11 +118,10 @@ def lm_system(
             ``triton_dev.lm_helpers.system`` where they run
             (:func:`triton_dev.dispatch.on_triton`) and the reference chain of
             :mod:`lm_helpers.residuals` elsewhere; ``"torch"`` always that chain.
-        row_cost: A dict (Triton only). A pass that scores the rows stores
-            each row's cost and valid count in it; a Jacobian pass at the same
-            parameters, clamp and threshold takes them from it instead of
-            scoring the rows again. Every Triton pass scores all rows in one
-            batch, so the values (and the cost) are the same either way.
+        row_cost: Optional dict. A Triton pass that scores the rows stores each
+            row's cost (``"c"``) and valid count (``"cnt"``) in it, and a
+            Jacobian pass at the same state reuses them instead of scoring the
+            rows again. A torch pass populates ``row_cost["cnt"]`` as well.
         depth_only: When ``True`` (with ``landmarks=True`` on Triton without
             ``feat``), build only ``land['h']`` and ``land['g']`` (cameras
             frozen, no ``H/g/V``).
@@ -199,8 +198,9 @@ def lm_system(
         else _groups(rows, build_land, chunk_rows)
     )
     kw = {"clamp_max": clamp_max, "huber_delta": huber_delta, "min_depth": min_depth}
-    cost, blocks, scale_parts = (
+    cost, blocks, scale_parts, cnts = (
         torch.zeros((), device=device, dtype=torch.float64),
+        [],
         [],
         [],
     )
@@ -277,11 +277,19 @@ def lm_system(
                     scale_parts.append((group[0], b[2]))
                     b = b[:2]
             else:
-                c_rows, b = _group_torch(
+                c_rows, n_rows, b = _group_torch(
                     params, geo, rows, group, R, t, g_land, need_jac, **kw
                 )
                 cost += c_rows.double().sum()
+                if row_cost is not None:
+                    cnts.append(n_rows)
             blocks.append(b)
+    if not triton and row_cost is not None:
+        row_cost["cnt"] = (
+            torch.cat(cnts)
+            if cnts
+            else torch.empty(0, device=device, dtype=torch.int64)
+        )
     H = g = None
     if need_jac:
         H, g = _assemble(
@@ -919,8 +927,8 @@ def _group_torch(
         kw["ew"] = geo["ew"][rows["src"][group[0]]]
     w = rows["w"][group[0]] if "w" in rows else None
     if not need_jac:
-        c_rows = lm_row_terms(*args, **kw, need_jac=False)[0]
-        return c_rows if w is None else c_rows * w, None
+        c_rows, n_rows = lm_row_terms(*args, **kw, need_jac=False)
+        return (c_rows if w is None else c_rows * w), n_rows, None
     kw["ext"] = rows["ext"]
     if rows["ext"] and "lvl" in rows:
         kw["pp_scale_t"] = torch.exp2(-rows["lvl"][group[0]].to(args[0].dtype))
@@ -930,10 +938,10 @@ def _group_torch(
         # weight scales (as the Triton kernel's inv_n).
         out = [x if x is None or i == 1 else x * w.view(-1, *[1] * (x.dim() - 1))
                for i, x in enumerate(out)]  # fmt: skip
-    c_rows, _, Hb, gb, h_rows, ga_rows, Vt = out
+    c_rows, n_rows, Hb, gb, h_rows, ga_rows, Vt = out
     if land is not None:
         _landmark_group(land, rows, group, h_rows, ga_rows, Vt)
-    return c_rows, (Hb, gb)
+    return c_rows, n_rows, (Hb, gb)
 
 
 def _site_idx(geo, rows, sl):
